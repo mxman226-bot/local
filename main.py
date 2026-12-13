@@ -18,7 +18,7 @@ from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
 from kivy.core.window import Window
-from kivy.graphics import Color, RoundedRectangle
+from kivy.graphics import Color, Line, RoundedRectangle
 from kivy.metrics import dp, sp
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
@@ -83,6 +83,28 @@ class RoundButton(ButtonBehavior, Label):
         self.paint.a = 0.4 if self.disabled else (0.75 if self.state == "down" else 1)
 
 
+class QualityButton(RoundButton):
+    """Gold card: outlined when idle, filled when chosen."""
+
+    def __init__(self, value, tag, **kwargs):
+        super().__init__(CARD, markup=True, halign="center", **kwargs)
+        self.text = (f"{value}p\n[font={REGULAR}][size={int(sp(9))}]"
+                     f"{tag}[/size][/font]")
+        with self.canvas.before:
+            self.edge = Color(*GOLD)
+            self.border = Line(width=dp(1.2))
+        self.bind(pos=self.outline, size=self.outline)
+        self.select(False)
+
+    def outline(self, *_):
+        self.border.rounded_rectangle = (self.x, self.y, self.width, self.height, dp(16))
+
+    def select(self, active):
+        self.paint.rgb = (GOLD if active else CARD)[:3]
+        self.edge.a = 1 if active else 0.45
+        self.color = BG if active else GOLD
+
+
 class ProgressLine(Widget):
     def __init__(self, **kwargs):
         super().__init__(size_hint_y=None, height=dp(8), **kwargs)
@@ -112,7 +134,7 @@ class Root(BoxLayout):
         self.add_widget(Widget(size_hint_y=0.4))
         self.add_widget(text_label("Video Downloader", 28, WHITE, BOLD, height=48))
         self.add_widget(text_label("TikTok  •  Instagram  •  YouTube", 14, GREY, height=24))
-        self.add_widget(Widget(size_hint_y=None, height=dp(18)))
+        self.add_widget(Widget(size_hint_y=None, height=dp(6)))
 
         row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(10))
         box = BoxLayout()
@@ -131,6 +153,18 @@ class Root(BoxLayout):
         paste.bind(on_release=self.paste)
         row.add_widget(paste)
         self.add_widget(row)
+
+        self.add_widget(text_label("Video quality", 13, GREY, height=20))
+        self.quality = 1080
+        self.quality_btns = {}
+        choices = BoxLayout(size_hint_y=None, height=dp(62), spacing=dp(9))
+        for value, tag in ((1080, "FULL HD"), (720, "HD"), (480, "SD"), (360, "SAVER")):
+            button = QualityButton(value, tag, font_size=sp(16))
+            button.bind(on_release=lambda _b, v=value: self.set_quality(v))
+            self.quality_btns[value] = button
+            choices.add_widget(button)
+        self.add_widget(choices)
+        self.set_quality(self.quality)
 
         self.video_btn = RoundButton(PINK, text="Download Video", color=WHITE,
                                      size_hint_y=None, height=dp(56))
@@ -176,6 +210,11 @@ class Root(BoxLayout):
             from android.permissions import Permission, request_permissions
             request_permissions([Permission.WRITE_EXTERNAL_STORAGE])
 
+    def set_quality(self, value):
+        self.quality = value
+        for quality, button in self.quality_btns.items():
+            button.select(quality == value)
+
     def paste(self, *_):
         self.url.text = (Clipboard.paste() or "").strip()
 
@@ -204,7 +243,7 @@ class Root(BoxLayout):
         if audio:
             return ["ba[ext=m4a]", "b"]
         # YouTube sends picture and sound as two files, we join them later
-        split = "bv[vcodec^=avc1][height<=1080],ba[ext=m4a]"
+        split = "bv[vcodec^=avc1],ba[ext=m4a]"
         if "youtu" in url:
             return [split, "b"]
         return ["b", "bv[ext=mp4],ba[ext=m4a]"]
@@ -216,7 +255,8 @@ class Root(BoxLayout):
             options = {
                 "outtmpl": str(Path(folder) / "%(title).50B [%(id)s].f%(format_id)s.%(ext)s"),
                 "format": choice,
-                "format_sort": ["vcodec:h264"],  # plays on every phone
+                # h264 plays on every phone, then the closest to the chosen quality
+                "format_sort": ["vcodec:h264", f"res:{self.quality}"],
                 "noplaylist": True,
                 "noprogress": True,
                 "retries": 3,
