@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 """Video Downloader (TikTok, Instagram, YouTube) - Android app (Kivy)."""
 
+import json
 import os
 import re
 import shutil
+import ssl
 import sys
 import tempfile
 import threading
+import urllib.request
 from pathlib import Path
 
 import certifi
@@ -32,6 +35,10 @@ if platform == "android":
     # Kivy replaces stdout/stderr in a way that crashes yt-dlp
     # ("'str' object has no attribute 'write'"), so send them nowhere
     sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+# Raise this number with every update (buildozer.spec reads it from here)
+__version__ = "3.4"
+LATEST_URL = "https://api.github.com/repos/mxman226-bot/local/releases/latest"
 
 BOLD = "Poppins-Bold.ttf"
 REGULAR = "Poppins-Regular.ttf"
@@ -59,6 +66,23 @@ def rounded(widget, color, radius=16):
 
     widget.bind(pos=update, size=update)
     return paint
+
+
+def version_tuple(text):
+    return tuple(int(n) for n in re.findall(r"\d+", text))
+
+
+def find_update():
+    """Return (version, apk link) if GitHub has a newer release, else None."""
+    context = ssl.create_default_context(cafile=certifi.where())
+    with urllib.request.urlopen(LATEST_URL, timeout=10, context=context) as reply:
+        release = json.load(reply)
+    if version_tuple(release["tag_name"]) <= version_tuple(__version__):
+        return None
+    for asset in release["assets"]:
+        if asset["name"].endswith(".apk"):
+            return release["tag_name"], asset["browser_download_url"]
+    return None
 
 
 def text_label(text, size, color, font=REGULAR, height=None):
@@ -131,6 +155,13 @@ class Root(BoxLayout):
         super().__init__(orientation="vertical", padding=[dp(22), dp(20)],
                          spacing=dp(14), **kwargs)
 
+        # hidden until a newer version is found
+        self.update_link = None
+        self.update_btn = RoundButton(GOLD, text="", color=BG, font_size=sp(14),
+                                      size_hint_y=None, height=0, opacity=0, disabled=True)
+        self.update_btn.bind(on_release=self.open_update)
+        self.add_widget(self.update_btn)
+
         self.add_widget(Widget(size_hint_y=0.4))
         self.add_widget(text_label("Video Downloader", 28, WHITE, BOLD, height=48))
         self.add_widget(text_label("TikTok  •  Instagram  •  YouTube", 14, GREY, height=24))
@@ -188,6 +219,32 @@ class Root(BoxLayout):
         self.android = None
         if platform == "android":
             self.setup_android()
+        threading.Thread(target=self.check_update, daemon=True).start()
+
+    def check_update(self):
+        try:
+            found = find_update()
+        except Exception:  # noqa: BLE001 - no internet, try next launch
+            return
+        if found:
+            Clock.schedule_once(lambda _dt: self.show_update(*found))
+
+    def show_update(self, version, link):
+        self.update_link = link
+        self.update_btn.text = f"Update available {version}  -  Tap to download"
+        self.update_btn.height = dp(46)
+        self.update_btn.opacity = 1
+        self.update_btn.disabled = False
+
+    def open_update(self, *_):
+        if not self.android:
+            import webbrowser
+            webbrowser.open(self.update_link)
+            return
+        from jnius import autoclass
+        intent = autoclass("android.content.Intent")
+        uri = autoclass("android.net.Uri").parse(self.update_link)
+        self.android["activity"].startActivity(intent(intent.ACTION_VIEW, uri))
 
     def setup_android(self):
         # Java classes must be loaded from the main thread
