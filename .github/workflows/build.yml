@@ -22,6 +22,13 @@ jobs:
             zlib1g-dev libncurses-dev libtinfo6 cmake libffi-dev libssl-dev autopoint gettext
       - name: Install buildozer
         run: pip install buildozer cython==0.29.34 setuptools
+      - name: Restore signing key
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          mkdir -p "$HOME/.android"
+          echo "$SIGNING_KEY" | base64 -d > "$HOME/.android/debug.keystore"
+          keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey
       - name: Build
         run: |
           buildozer -v android debug || true
