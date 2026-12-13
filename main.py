@@ -3,6 +3,7 @@
 
 import os
 import shutil
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -24,6 +25,11 @@ from kivy.uix.textinput import TextInput
 from kivy.utils import platform
 
 FONT = "DejaVuSans.ttf"
+
+if platform == "android":
+    # Kivy بيبدّل stdout و stderr بشكل بيوقّع yt-dlp
+    # ('str' object has no attribute 'write') فبنوجّههم لملف فاضي
+    sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
 def ar(text):
@@ -96,6 +102,7 @@ class Root(BoxLayout):
                     "outtmpl": str(Path(tmp) / "%(uploader,id)s - %(title).60B [%(id)s].%(ext)s"),
                     "format": "b",
                     "noplaylist": True,
+                    "noprogress": True,
                     "retries": 3,
                 }
                 with yt_dlp.YoutubeDL(options) as ydl:
