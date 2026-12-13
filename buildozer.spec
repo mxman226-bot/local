@@ -1,11 +1,14 @@
 [app]
-title = TikTok Downloader
+title = Video Downloader
 package.name = tiktokdownloader
-package.domain = org.example
+package.domain = com.mohamedayman
 source.dir = .
-source.include_exts = py,ttf
-version = 1.0
-requirements = python3,kivy,yt-dlp,certifi,openssl,pyjnius,android,arabic-reshaper,python-bidi==0.4.2,six
+source.include_exts = py,ttf,otf,png
+version = 3.1
+icon.filename = %(source.dir)s/icon.png
+presplash.filename = %(source.dir)s/icon.png
+android.presplash_color = #0B0B12
+requirements = python3,kivy,yt-dlp,certifi,openssl,pyjnius,android
 orientation = portrait
 fullscreen = 0
 android.permissions = INTERNET, (name=android.permission.WRITE_EXTERNAL_STORAGE;maxSdkVersion=28)
