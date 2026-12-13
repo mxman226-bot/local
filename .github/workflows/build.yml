@@ -3,6 +3,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -35,6 +38,14 @@ jobs:
           SDK="$HOME/.buildozer/android/platform/android-sdk"
           yes | "$SDK/tools/bin/sdkmanager" --sdk_root="$SDK" "build-tools;37.0.0"
           buildozer -v android debug
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -oP '^__version__ = "\K[^"]+' main.py)
+          cp bin/*.apk VideoDownloader.apk
+          gh release create "v$VERSION" VideoDownloader.apk --title "Version $VERSION" --notes "Video Downloader $VERSION" \
+            || gh release upload "v$VERSION" VideoDownloader.apk --clobber
       - uses: actions/upload-artifact@v4
         with:
           name: apk
