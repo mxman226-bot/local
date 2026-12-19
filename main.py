@@ -43,7 +43,12 @@ if platform == "android":
     sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "3.6"
+__version__ = "3.7"
+# ---- Ads (AdMob rewarded ad unlocks the top qualities) ----
+USE_TEST_ADS = True            # True = Google's test ad. Set False for real ads when you release
+AD_UNIT_REAL = "ca-app-pub-7380989441923126/4995344091"
+AD_UNIT_TEST = "ca-app-pub-3940256099942544/5224354917"   # official Google test unit
+PREMIUM_FROM = 1080            # this quality and above needs an ad
 LATEST_URL = "https://api.github.com/repos/mxman226-bot/local/releases/latest"
 
 BOLD = "Poppins-Bold.ttf"
@@ -256,6 +261,91 @@ class ProgressLine(Widget):
         self.fill.size = (self.width * self.value, self.height)
 
 
+if platform == "android":
+    from jnius import PythonJavaClass, java_method
+
+    class AdListener(PythonJavaClass):
+        """Receives ad events from RewardedHelper.java."""
+        __javainterfaces__ = ["com/mohamedayman/ads/RewardedHelper$Listener"]
+        __javacontext__ = "app"
+
+        def __init__(self, callback):
+            super().__init__()
+            self.callback = callback
+
+        @java_method("(Ljava/lang/String;Ljava/lang/String;)V")
+        def onEvent(self, name, info):
+            Clock.schedule_once(lambda _dt: self.callback(name, info))
+
+
+class AdManager:
+    """Loads a rewarded ad in advance and shows it on request.
+    If anything goes wrong (no internet, no fill, not Android) the user is never blocked."""
+
+    def __init__(self, activity):
+        self.activity = activity
+        self.helper = None
+        self.listener = None
+        self.loaded = False
+        self.pending = None
+        if platform != "android":
+            return
+        try:
+            from jnius import autoclass
+            self.helper = autoclass("com.mohamedayman.ads.RewardedHelper")
+            self.listener = AdListener(self.on_event)
+            self.helper.init(activity)
+            self.load()
+        except Exception:  # noqa: BLE001 - ads are optional
+            self.helper = None
+
+    @property
+    def enabled(self):
+        return self.helper is not None
+
+    def load(self, *_):
+        if not self.helper:
+            return
+        unit = AD_UNIT_TEST if USE_TEST_ADS else AD_UNIT_REAL
+        try:
+            self.helper.load(self.activity, unit, self.listener)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def show(self, callback):
+        """callback("rewarded" | "skipped" | "unavailable")"""
+        if not self.helper or not self.loaded:
+            self.load()
+            callback("unavailable")
+            return
+        self.pending = callback
+        try:
+            self.helper.show(self.activity, self.listener)
+        except Exception:  # noqa: BLE001
+            self.pending = None
+            callback("unavailable")
+
+    def finish(self, result):
+        callback, self.pending = self.pending, None
+        if callback:
+            callback(result)
+
+    def on_event(self, name, info):
+        if name == "loaded":
+            self.loaded = True
+        elif name == "load_failed":
+            self.loaded = False
+            Clock.schedule_once(self.load, 45)   # try again a bit later
+        elif name == "dismissed":
+            self.loaded = False
+            self.load()
+            self.finish("rewarded" if info == "1" else "skipped")
+        elif name in ("show_failed", "not_ready"):
+            self.loaded = False
+            self.load()
+            self.finish("unavailable")
+
+
 class Chip(Label):
     """Small rounded tag with a coloured name (a supported website)."""
 
@@ -405,8 +495,11 @@ class Root(BoxLayout):
         self.add_widget(text_label("Mohamed Ayman", 36, GOLD, SIGNATURE, height=52))
 
         self.android = None
+        self.ads = None
+        self.unlocked = set()    # links whose top quality was already unlocked
         if platform == "android":
             self.setup_android()
+            self.ads = AdManager(self.android["activity"])
         threading.Thread(target=self.check_update, daemon=True).start()
 
         # soft glow in the corners + fade-in on launch
@@ -498,13 +591,17 @@ class Root(BoxLayout):
         self.grid.cols = 3
         self.quality_btns = []
         for choice in choices:
-            button = QualityButton(choice["label"], choice["tag"], font_size=sp(16),
+            ad_tag = "  •  AD" if self.needs_ad(choice) else ""
+            button = QualityButton(choice["label"], choice["tag"] + ad_tag, font_size=sp(16),
                                    size_hint_y=None, height=dp(58))
             button.bind(on_release=lambda _b, c=choice: self.set_quality(c))
             self.quality_btns.append((choice, button))
             self.grid.add_widget(button)
         self.set_quality(choices[0])
         self.show("Pick a quality, then tap Download", GREY)
+
+    def needs_ad(self, choice):
+        return bool(choice and self.ads and self.ads.enabled and choice["height"] >= PREMIUM_FROM)
 
     def set_quality(self, choice):
         self.quality = choice
@@ -576,12 +673,31 @@ class Root(BoxLayout):
         if not audio and match.group(0) != self.info_url:
             self.check_link()  # new link: list its qualities first
             return
+        url = match.group(0)
+        choice = None if audio or url != self.info_url else self.quality
+        if self.needs_ad(choice) and (url, choice["height"]) not in self.unlocked:
+            self.video_btn.disabled = self.audio_btn.disabled = True
+            self.show("Watch a short ad to unlock this quality...", GOLD)
+            self.ads.show(lambda result: self.after_ad(result, url, audio, choice))
+            return
+        self.launch(url, audio, choice)
+
+    def after_ad(self, result, url, audio, choice):
+        if result == "skipped":  # closed before the end: no reward
+            self.video_btn.disabled = self.audio_btn.disabled = False
+            self.show("Watch the whole ad to unlock " + choice["label"] + ", or pick a lower quality", PINK)
+            return
+        if result == "rewarded":
+            self.unlocked.add((url, choice["height"]))
+        # "unavailable" (no ad right now): don't block the user, just continue
+        self.launch(url, audio, choice)
+
+    def launch(self, url, audio, choice):
         self.video_btn.disabled = self.audio_btn.disabled = True
         self.progress.set(0)
         self.show("Starting...", GREY)
         cache = App.get_running_app().user_data_dir
-        choice = None if audio or match.group(0) != self.info_url else self.quality
-        threading.Thread(target=self.work, args=(match.group(0), audio, cache, choice),
+        threading.Thread(target=self.work, args=(url, audio, cache, choice),
                          daemon=True).start()
 
     def hook(self, data):
