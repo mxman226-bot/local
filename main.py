@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Video Downloader (TikTok, Instagram, YouTube) - Android app (Kivy)."""
+"""Video Downloader (TikTok, Instagram, YouTube, Facebook) - Android app (Kivy)."""
 
 import json
 import os
@@ -25,7 +25,9 @@ from kivy.graphics import Color, Line, RoundedRectangle
 from kivy.metrics import dp, sp
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
+from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 from kivy.utils import get_color_from_hex as hex_color
@@ -37,7 +39,7 @@ if platform == "android":
     sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "3.4"
+__version__ = "3.5"
 LATEST_URL = "https://api.github.com/repos/mxman226-bot/local/releases/latest"
 
 BOLD = "Poppins-Bold.ttf"
@@ -52,7 +54,7 @@ WHITE = hex_color("#FFFFFF")
 GREY = hex_color("#8E8EA8")
 GOLD = hex_color("#E8C468")
 
-LINK = re.compile(r"https?://[^\s/]*(?:tiktok\.com|instagram\.com|youtube\.com|youtu\.be)/\S+")
+LINK = re.compile(r"https?://[^\s/]*(?:tiktok\.com|instagram\.com|youtube\.com|youtu\.be|facebook\.com|fb\.watch|fb\.com)/\S+")
 
 
 def rounded(widget, color, radius=16):
@@ -66,6 +68,71 @@ def rounded(widget, color, radius=16):
 
     widget.bind(pos=update, size=update)
     return paint
+
+
+def human_size(size):
+    if not size:
+        return ""
+    size = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit in ("B", "KB") else f"{size:.1f} {unit}"
+        size /= 1024
+
+
+def size_of(fmt, duration=None):
+    """File size of a format in bytes (exact, or estimated), or None."""
+    size = fmt.get("filesize") or fmt.get("filesize_approx")
+    if not size and duration and fmt.get("tbr"):
+        size = fmt["tbr"] * 1000 / 8 * duration
+    return size
+
+
+def build_choices(info):
+    """List the real qualities of a video: [{height, label, tag, selector}], best first."""
+    formats = info.get("formats") or []
+    duration = info.get("duration")
+
+    audios = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") != "none"]
+    best_audio = max(audios, key=lambda f: (f.get("ext") == "m4a", f.get("abr") or f.get("tbr") or 0),
+                     default=None)
+    audio_size = size_of(best_audio, duration) if best_audio else None
+
+    groups = {}
+    for f in formats:
+        if f.get("vcodec") == "none" or f.get("ext") == "mhtml":
+            continue
+        if "storyboard" in str(f.get("format_note", "")).lower() or not f.get("format_id"):
+            continue
+        groups.setdefault(f.get("height") or 0, []).append(f)
+
+    def score(f):
+        codec = str(f.get("vcodec") or "")
+        return (f.get("acodec") != "none",              # picture + sound in one file
+                codec.startswith(("avc", "h264")),       # plays on every phone
+                f.get("ext") == "mp4",
+                str(f.get("protocol", "")).startswith("http"),
+                f.get("tbr") or 0)
+
+    choices = []
+    for height, group in groups.items():
+        best = max(group, key=score)
+        size = size_of(best, duration)
+        if best.get("acodec") == "none":
+            # picture only (YouTube, Facebook HD...): the sound is downloaded next to it
+            selector = f"{best['format_id']},ba[ext=m4a]/ba"
+            if size and audio_size:
+                size += audio_size
+        else:
+            selector = best["format_id"]
+        choices.append({
+            "height": height,
+            "label": f"{height}p" if height else "Original",
+            "tag": human_size(size) or "MP4",
+            "selector": selector,
+        })
+    choices.sort(key=lambda c: c["height"], reverse=True)
+    return choices
 
 
 def version_tuple(text):
@@ -110,9 +177,9 @@ class RoundButton(ButtonBehavior, Label):
 class QualityButton(RoundButton):
     """Gold card: outlined when idle, filled when chosen."""
 
-    def __init__(self, value, tag, **kwargs):
+    def __init__(self, title, tag, **kwargs):
         super().__init__(CARD, markup=True, halign="center", **kwargs)
-        self.text = (f"{value}p\n[font={REGULAR}][size={int(sp(9))}]"
+        self.text = (f"{title}\n[font={REGULAR}][size={int(sp(9))}]"
                      f"{tag}[/size][/font]")
         with self.canvas.before:
             self.edge = Color(*GOLD)
@@ -152,8 +219,8 @@ class ProgressLine(Widget):
 
 class Root(BoxLayout):
     def __init__(self, **kwargs):
-        super().__init__(orientation="vertical", padding=[dp(22), dp(20)],
-                         spacing=dp(14), **kwargs)
+        super().__init__(orientation="vertical", padding=[dp(22), dp(16)],
+                         spacing=dp(10), **kwargs)
 
         # hidden until a newer version is found
         self.update_link = None
@@ -162,9 +229,9 @@ class Root(BoxLayout):
         self.update_btn.bind(on_release=self.open_update)
         self.add_widget(self.update_btn)
 
-        self.add_widget(Widget(size_hint_y=0.4))
+        self.add_widget(Widget(size_hint_y=0.3))
         self.add_widget(text_label("Video Downloader", 28, WHITE, BOLD, height=48))
-        self.add_widget(text_label("TikTok  •  Instagram  •  YouTube", 14, GREY, height=24))
+        self.add_widget(text_label("TikTok  •  Instagram  •  YouTube  •  Facebook", 14, GREY, height=24))
         self.add_widget(Widget(size_hint_y=None, height=dp(6)))
 
         row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(10))
@@ -172,11 +239,13 @@ class Root(BoxLayout):
         rounded(box, CARD)
         self.url = TextInput(
             hint_text="Paste video link here", multiline=False,
+            write_tab=False,
             font_name=REGULAR, font_size=sp(14),
             background_color=(0, 0, 0, 0), foreground_color=WHITE,
             hint_text_color=GREY, cursor_color=CYAN,
             padding=[dp(14), dp(17), dp(10), dp(10)],
         )
+        self.url.bind(on_text_validate=lambda *_: self.check_link())
         box.add_widget(self.url)
         row.add_widget(box)
         paste = RoundButton(CARD, text="Paste", color=CYAN, font_size=sp(14),
@@ -185,17 +254,18 @@ class Root(BoxLayout):
         row.add_widget(paste)
         self.add_widget(row)
 
-        self.add_widget(text_label("Video quality", 13, GREY, height=20))
-        self.quality = 1080
-        self.quality_btns = {}
-        choices = BoxLayout(size_hint_y=None, height=dp(62), spacing=dp(9))
-        for value, tag in ((1080, "FULL HD"), (720, "HD"), (480, "SD"), (360, "SAVER")):
-            button = QualityButton(value, tag, font_size=sp(16))
-            button.bind(on_release=lambda _b, v=value: self.set_quality(v))
-            self.quality_btns[value] = button
-            choices.add_widget(button)
-        self.add_widget(choices)
-        self.set_quality(self.quality)
+        self.add_widget(text_label("Choose the quality", 13, GREY, height=20))
+        self.quality = None      # the choice dict picked by the user
+        self.choices = []
+        self.info_url = None     # link the choices belong to
+        self.checking = False
+        self.quality_btns = []
+        scroll = ScrollView(size_hint_y=None, height=dp(124), do_scroll_x=False)
+        self.grid = GridLayout(cols=3, spacing=dp(9), size_hint_y=None, padding=[0, 0, 0, dp(2)])
+        self.grid.bind(minimum_height=self.grid.setter("height"))
+        scroll.add_widget(self.grid)
+        self.add_widget(scroll)
+        self.show_hint("Paste a link to see the available qualities")
 
         self.video_btn = RoundButton(PINK, text="Download Video", color=WHITE,
                                      size_hint_y=None, height=dp(56))
@@ -267,24 +337,104 @@ class Root(BoxLayout):
             from android.permissions import Permission, request_permissions
             request_permissions([Permission.WRITE_EXTERNAL_STORAGE])
 
-    def set_quality(self, value):
-        self.quality = value
-        for quality, button in self.quality_btns.items():
-            button.select(quality == value)
+    def show_hint(self, text):
+        self.grid.clear_widgets()
+        self.quality_btns = []
+        self.grid.cols = 1
+        hint = text_label(text, 13, GREY, height=56)
+        self.grid.add_widget(hint)
+
+    def show_choices(self, url, title, choices):
+        self.checking = False
+        self.info_url, self.choices = url, choices
+        self.video_btn.disabled = self.audio_btn.disabled = False
+        if not choices:
+            self.quality = None
+            self.show_hint("Qualities not listed - the best one will be downloaded")
+            self.show(title[:80], WHITE)
+            return
+        self.grid.clear_widgets()
+        self.grid.cols = 3
+        self.quality_btns = []
+        for choice in choices:
+            button = QualityButton(choice["label"], choice["tag"], font_size=sp(16),
+                                   size_hint_y=None, height=dp(58))
+            button.bind(on_release=lambda _b, c=choice: self.set_quality(c))
+            self.quality_btns.append((choice, button))
+            self.grid.add_widget(button)
+        self.set_quality(choices[0])
+        self.show(title[:80] + "\nPick a quality, then tap Download", WHITE)
+
+    def set_quality(self, choice):
+        self.quality = choice
+        for item, button in self.quality_btns:
+            button.select(item is choice)
 
     def paste(self, *_):
         self.url.text = (Clipboard.paste() or "").strip()
+        self.check_link()
+
+    def check_link(self, *_):
+        match = LINK.search(self.url.text)
+        if not match:
+            self.show("Paste a TikTok, Instagram, YouTube or Facebook link", PINK)
+            return
+        url = match.group(0)
+        if self.checking or url == self.info_url:
+            return
+        self.checking = True
+        self.quality = None
+        self.show_hint("Checking the video...")
+        self.show("", GREY)
+        self.video_btn.disabled = self.audio_btn.disabled = True
+        threading.Thread(target=self.fetch_info, args=(url,), daemon=True).start()
+
+    def fetch_info(self, url):
+        try:
+            import yt_dlp
+            options = {"noplaylist": True, "noprogress": True, "quiet": True,
+                       "skip_download": True, "retries": 3}
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(url, download=False)
+            choices = build_choices(info)
+            title = info.get("title") or "Video"
+            Clock.schedule_once(lambda _dt: self.show_choices(url, title, choices))
+        except Exception as exc:  # noqa: BLE001
+            message = self.clean_error(exc)
+            Clock.schedule_once(lambda _dt: self.check_failed(message))
+
+    def check_failed(self, message):
+        self.checking = False
+        self.info_url = None
+        self.video_btn.disabled = self.audio_btn.disabled = False
+        self.show_hint("Could not read the qualities")
+        self.show("Failed: " + message, PINK)
+
+    @staticmethod
+    def clean_error(exc):
+        message = re.sub(r"\x1b\[[0-9;]*m", "", str(exc)).replace("ERROR: ", "")
+        low = message.lower()
+        if "login" in low or "private" in low or "cookies" in low:
+            return "This video is private or needs login (public videos only)"
+        return message[:160]
 
     def start(self, audio):
         match = LINK.search(self.url.text)
         if not match:
-            self.show("Paste a TikTok, Instagram or YouTube link", PINK)
+            self.show("Paste a TikTok, Instagram, YouTube or Facebook link", PINK)
+            return
+        if self.checking:
+            self.show("Wait, checking the video...", GREY)
+            return
+        if not audio and match.group(0) != self.info_url:
+            self.check_link()  # new link: list its qualities first
             return
         self.video_btn.disabled = self.audio_btn.disabled = True
         self.progress.set(0)
         self.show("Starting...", GREY)
         cache = App.get_running_app().user_data_dir
-        threading.Thread(target=self.work, args=(match.group(0), audio, cache),
+        choice = None if audio or match.group(0) != self.info_url else self.quality
+        threading.Thread(target=self.work, args=(match.group(0), audio, cache, choice),
                          daemon=True).start()
 
     def hook(self, data):
@@ -295,25 +445,27 @@ class Root(BoxLayout):
             part = data.get("downloaded_bytes", 0) / total
             Clock.schedule_once(lambda _dt: self.show_progress(part))
 
-    def selectors(self, url, audio):
+    def selectors(self, url, audio, choice=None):
         """Format choices to try, in order."""
         if audio:
             return ["ba[ext=m4a]", "b"]
+        if choice:  # the exact quality the user picked, then the best as a fallback
+            return [choice["selector"], "b"]
         # YouTube sends picture and sound as two files, we join them later
         split = "bv[vcodec^=avc1],ba[ext=m4a]"
         if "youtu" in url:
             return [split, "b"]
         return ["b", "bv[ext=mp4],ba[ext=m4a]"]
 
-    def download(self, url, audio, folder):
+    def download(self, url, audio, folder, choice=None):
         import yt_dlp
-        choices = self.selectors(url, audio)
+        choices = self.selectors(url, audio, choice)
         for number, choice in enumerate(choices, 1):
             options = {
                 "outtmpl": str(Path(folder) / "%(title).50B [%(id)s].f%(format_id)s.%(ext)s"),
                 "format": choice,
                 # h264 plays on every phone, then the closest to the chosen quality
-                "format_sort": ["vcodec:h264", f"res:{self.quality}"],
+                "format_sort": ["vcodec:h264", "res"],
                 "noplaylist": True,
                 "noprogress": True,
                 "retries": 3,
@@ -327,10 +479,10 @@ class Root(BoxLayout):
                 if number == len(choices) or "Requested format" not in str(exc):
                     raise
 
-    def work(self, url, audio, cache):
+    def work(self, url, audio, cache, choice=None):
         try:
             with tempfile.TemporaryDirectory(dir=cache) as tmp:
-                self.download(url, audio, tmp)
+                self.download(url, audio, tmp, choice)
                 groups = {}  # files that belong to the same video
                 for f in sorted(Path(tmp).iterdir()):
                     if f.is_file():
@@ -341,8 +493,7 @@ class Root(BoxLayout):
                     self.save_to_downloads(self.prepare(Path(tmp) / name, files, audio))
             self.finish("Done! Saved in your Download folder", CYAN, 1)
         except Exception as exc:  # noqa: BLE001
-            message = re.sub(r"\x1b\[[0-9;]*m", "", str(exc)).replace("ERROR: ", "")
-            self.finish("Failed: " + message[:160], PINK, 0)
+            self.finish("Failed: " + self.clean_error(exc), PINK, 0)
         finally:
             if self.android:
                 import jnius
@@ -449,7 +600,17 @@ class TikTokApp(App):
     def build(self):
         Window.clearcolor = BG
         Window.softinput_mode = "below_target"
-        return Root()
+        root = Root(size_hint_y=None)
+        scroll = ScrollView(do_scroll_x=False)
+
+        def fit(*_):  # fill the screen, scroll only when the phone is small
+            root.height = max(root.minimum_height, Window.height)
+
+        root.bind(minimum_height=fit)
+        Window.bind(height=fit)
+        scroll.add_widget(root)
+        fit()
+        return scroll
 
 
 if __name__ == "__main__":
