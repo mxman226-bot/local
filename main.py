@@ -17,15 +17,19 @@ import certifi
 # Android needs to be told where the SSL certificates are
 os.environ["SSL_CERT_FILE"] = certifi.where()
 
+from kivy.animation import Animation
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
 from kivy.core.window import Window
-from kivy.graphics import Color, Line, RoundedRectangle
+from kivy.graphics import Color, Ellipse, Line, RoundedRectangle
+from kivy.graphics.texture import Texture
 from kivy.metrics import dp, sp
 from kivy.uix.behaviors import ButtonBehavior
+from kivy.uix.anchorlayout import AnchorLayout
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.gridlayout import GridLayout
+from kivy.uix.image import AsyncImage
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
@@ -39,7 +43,7 @@ if platform == "android":
     sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "3.5"
+__version__ = "3.6"
 LATEST_URL = "https://api.github.com/repos/mxman226-bot/local/releases/latest"
 
 BOLD = "Poppins-Bold.ttf"
@@ -53,6 +57,12 @@ CYAN = hex_color("#25F4EE")
 WHITE = hex_color("#FFFFFF")
 GREY = hex_color("#8E8EA8")
 GOLD = hex_color("#E8C468")
+PINK_DARK = hex_color("#C41E48")
+CYAN_DARK = hex_color("#12B5B0")
+LINE = hex_color("#26263A")
+
+SITES = (("TikTok", "#25F4EE"), ("Instagram", "#E1306C"),
+         ("YouTube", "#FF4444"), ("Facebook", "#4C8DF6"))
 
 LINK = re.compile(r"https?://[^\s/]*(?:tiktok\.com|instagram\.com|youtube\.com|youtu\.be|facebook\.com|fb\.watch|fb\.com)/\S+")
 
@@ -68,6 +78,25 @@ def rounded(widget, color, radius=16):
 
     widget.bind(pos=update, size=update)
     return paint
+
+
+def gradient(top, bottom, vertical=True):
+    """Small texture that fades from one colour to another."""
+    texture = Texture.create(size=(1, 2) if vertical else (2, 1), colorfmt="rgba")
+    first, second = (bottom, top) if vertical else (top, bottom)  # texture rows start at the bottom
+    data = bytes(int(v * 255) for color in (first, second) for v in (*color[:3], 1))
+    texture.blit_buffer(data, colorfmt="rgba", bufferfmt="ubyte")
+    texture.mag_filter = "linear"
+    return texture
+
+
+def duration_text(seconds):
+    if not seconds:
+        return ""
+    seconds = int(seconds)
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
 
 
 def human_size(size):
@@ -163,11 +192,21 @@ def text_label(text, size, color, font=REGULAR, height=None):
 
 
 class RoundButton(ButtonBehavior, Label):
-    def __init__(self, bg, **kwargs):
+    def __init__(self, bg, grad=None, **kwargs):
         kwargs.setdefault("font_name", BOLD)
         kwargs.setdefault("font_size", sp(16))
         super().__init__(**kwargs)
-        self.paint = rounded(self, bg)
+        if grad:  # (top colour, bottom colour)
+            with self.canvas.before:
+                self.paint = Color(1, 1, 1, 1)
+                rect = RoundedRectangle(radius=[dp(16)], texture=gradient(*grad))
+
+            def update(*_):
+                rect.pos, rect.size = self.pos, self.size
+
+            self.bind(pos=update, size=update)
+        else:
+            self.paint = rounded(self, bg)
         self.bind(state=self.fade, disabled=self.fade)
 
     def fade(self, *_):
@@ -203,8 +242,8 @@ class ProgressLine(Widget):
         with self.canvas:
             Color(*CARD)
             self.track = RoundedRectangle(radius=[dp(4)])
-            Color(*CYAN)
-            self.fill = RoundedRectangle(radius=[dp(4)])
+            Color(1, 1, 1, 1)
+            self.fill = RoundedRectangle(radius=[dp(4)], texture=gradient(PINK, CYAN, vertical=False))
         self.bind(pos=self.redraw, size=self.redraw)
 
     def set(self, value):
@@ -215,6 +254,65 @@ class ProgressLine(Widget):
         self.track.pos, self.track.size = self.pos, self.size
         self.fill.pos = self.pos
         self.fill.size = (self.width * self.value, self.height)
+
+
+class Chip(Label):
+    """Small rounded tag with a coloured name (a supported website)."""
+
+    def __init__(self, text, color, **kwargs):
+        super().__init__(text=text, font_name=BOLD, font_size=sp(11), color=hex_color(color),
+                         size_hint=(None, None), height=dp(26), **kwargs)
+        self.bind(texture_size=lambda w, size: setattr(w, "width", size[0] + dp(20)))
+        with self.canvas.before:
+            tint = hex_color(color)
+            Color(tint[0], tint[1], tint[2], 0.14)
+            rect = RoundedRectangle(radius=[dp(13)])
+        self.bind(pos=lambda w, p: setattr(rect, "pos", p), size=lambda w, s: setattr(rect, "size", s))
+
+
+class InfoCard(BoxLayout):
+    """Picture, title and length of the checked video. Slides open when there is something to show."""
+
+    def __init__(self, **kwargs):
+        super().__init__(size_hint_y=None, height=0, opacity=0, spacing=dp(12),
+                         padding=dp(10), **kwargs)
+        rounded(self, CARD)
+        with self.canvas.after:
+            Color(*LINE)
+            self.edge = Line(width=dp(1))
+        self.bind(pos=self.outline, size=self.outline)
+
+        self.thumb = AsyncImage(size_hint_x=None, width=dp(100), opacity=0)
+        if hasattr(self.thumb, "fit_mode"):
+            self.thumb.fit_mode = "cover"
+        else:
+            self.thumb.allow_stretch, self.thumb.keep_ratio = True, False
+        self.thumb.bind(on_load=lambda *_: setattr(self.thumb, "opacity", 1))
+        self.add_widget(self.thumb)
+
+        info = BoxLayout(orientation="vertical", spacing=dp(4))
+        self.title = Label(font_name=BOLD, font_size=sp(13), color=WHITE, halign="left",
+                           valign="top", max_lines=3)
+        self.title.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.meta = Label(font_name=REGULAR, font_size=sp(11), color=GREY, halign="left",
+                          valign="bottom", size_hint_y=None, height=dp(18))
+        self.meta.bind(size=lambda w, s: setattr(w, "text_size", s))
+        info.add_widget(self.title)
+        info.add_widget(self.meta)
+        self.add_widget(info)
+
+    def outline(self, *_):
+        self.edge.rounded_rectangle = (self.x, self.y, self.width, self.height, dp(16))
+
+    def show(self, title, meta, thumb):
+        self.title.text, self.meta.text = title, meta
+        self.thumb.opacity = 0
+        self.thumb.source = thumb or ""
+        self.thumb.width = dp(100) if thumb else 0
+        Animation(height=dp(84), opacity=1, d=0.3, t="out_cubic").start(self)
+
+    def hide(self):
+        Animation(height=0, opacity=0, d=0.2).start(self)
 
 
 class Root(BoxLayout):
@@ -229,14 +327,30 @@ class Root(BoxLayout):
         self.update_btn.bind(on_release=self.open_update)
         self.add_widget(self.update_btn)
 
-        self.add_widget(Widget(size_hint_y=0.3))
-        self.add_widget(text_label("Video Downloader", 28, WHITE, BOLD, height=48))
-        self.add_widget(text_label("TikTok  •  Instagram  •  YouTube  •  Facebook", 14, GREY, height=24))
-        self.add_widget(Widget(size_hint_y=None, height=dp(6)))
+        self.add_widget(Widget(size_hint_y=0.25))
+        self.add_widget(text_label(f"[color=#FFFFFF]Video[/color] [color=#FE2C55]Downloader[/color]",
+                                   30, WHITE, BOLD, height=50))
+        self.children[0].markup = True
+        self.add_widget(text_label("Save videos in the quality you choose", 13, GREY, height=22))
+
+        chips = BoxLayout(size_hint=(None, None), height=dp(26), spacing=dp(7))
+        chips.bind(minimum_width=chips.setter("width"))
+        chips.size_hint_x = None
+        for name, color in SITES:
+            chips.add_widget(Chip(name, color))
+        holder = AnchorLayout(anchor_x="center", size_hint_y=None, height=dp(30))
+        holder.add_widget(chips)
+        self.add_widget(holder)
+        self.add_widget(Widget(size_hint_y=None, height=dp(4)))
 
         row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(10))
         box = BoxLayout()
         rounded(box, CARD)
+        with box.canvas.after:
+            self.field_edge_color = Color(*LINE)
+            self.field_edge = Line(width=dp(1.1))
+        box.bind(pos=self.field_outline, size=self.field_outline)
+        self.field_box = box
         self.url = TextInput(
             hint_text="Paste video link here", multiline=False,
             write_tab=False,
@@ -246,6 +360,7 @@ class Root(BoxLayout):
             padding=[dp(14), dp(17), dp(10), dp(10)],
         )
         self.url.bind(on_text_validate=lambda *_: self.check_link())
+        self.url.bind(focus=self.field_focus)
         box.add_widget(self.url)
         row.add_widget(box)
         paste = RoundButton(CARD, text="Paste", color=CYAN, font_size=sp(14),
@@ -254,7 +369,10 @@ class Root(BoxLayout):
         row.add_widget(paste)
         self.add_widget(row)
 
-        self.add_widget(text_label("Choose the quality", 13, GREY, height=20))
+        self.card = InfoCard()
+        self.add_widget(self.card)
+
+        self.add_widget(text_label("QUALITY", 11, GOLD, BOLD, height=18))
         self.quality = None      # the choice dict picked by the user
         self.choices = []
         self.info_url = None     # link the choices belong to
@@ -267,19 +385,19 @@ class Root(BoxLayout):
         self.add_widget(scroll)
         self.show_hint("Paste a link to see the available qualities")
 
-        self.video_btn = RoundButton(PINK, text="Download Video", color=WHITE,
-                                     size_hint_y=None, height=dp(56))
+        self.video_btn = RoundButton(PINK, grad=(PINK, PINK_DARK), text="Download Video",
+                                     color=WHITE, size_hint_y=None, height=dp(56))
         self.video_btn.bind(on_release=lambda *_: self.start(audio=False))
         self.add_widget(self.video_btn)
 
-        self.audio_btn = RoundButton(CYAN, text="Download Audio Only", color=BG,
-                                     size_hint_y=None, height=dp(56))
+        self.audio_btn = RoundButton(CYAN, grad=(CYAN, CYAN_DARK), text="Download Audio Only",
+                                     color=BG, size_hint_y=None, height=dp(56))
         self.audio_btn.bind(on_release=lambda *_: self.start(audio=True))
         self.add_widget(self.audio_btn)
 
         self.progress = ProgressLine()
         self.add_widget(self.progress)
-        self.status = text_label("", 14, GREY, height=90)
+        self.status = text_label("", 13, GREY, height=70)
         self.add_widget(self.status)
 
         self.add_widget(Widget())
@@ -290,6 +408,29 @@ class Root(BoxLayout):
         if platform == "android":
             self.setup_android()
         threading.Thread(target=self.check_update, daemon=True).start()
+
+        # soft glow in the corners + fade-in on launch
+        with self.canvas.before:
+            Color(PINK[0], PINK[1], PINK[2], 0.09)
+            self.glow1 = Ellipse()
+            Color(CYAN[0], CYAN[1], CYAN[2], 0.07)
+            self.glow2 = Ellipse()
+        self.bind(pos=self.place_glow, size=self.place_glow)
+        self.opacity = 0
+        Animation(opacity=1, d=0.5).start(self)
+
+    def place_glow(self, *_):
+        big = max(self.width, dp(300)) * 0.9
+        self.glow1.size = self.glow2.size = (big, big)
+        self.glow1.pos = (self.right - big * 0.7, self.top - big * 0.6)
+        self.glow2.pos = (self.x - big * 0.3, self.y - big * 0.3)
+
+    def field_outline(self, *_):
+        box = self.field_box
+        self.field_edge.rounded_rectangle = (box.x, box.y, box.width, box.height, dp(16))
+
+    def field_focus(self, _w, focused):
+        self.field_edge_color.rgba = CYAN if focused else LINE
 
     def check_update(self):
         try:
@@ -344,14 +485,14 @@ class Root(BoxLayout):
         hint = text_label(text, 13, GREY, height=56)
         self.grid.add_widget(hint)
 
-    def show_choices(self, url, title, choices):
+    def show_choices(self, url, meta, choices):
         self.checking = False
         self.info_url, self.choices = url, choices
         self.video_btn.disabled = self.audio_btn.disabled = False
+        self.card.show(meta["title"], meta["meta"], meta["thumb"])
         if not choices:
             self.quality = None
             self.show_hint("Qualities not listed - the best one will be downloaded")
-            self.show(title[:80], WHITE)
             return
         self.grid.clear_widgets()
         self.grid.cols = 3
@@ -363,7 +504,7 @@ class Root(BoxLayout):
             self.quality_btns.append((choice, button))
             self.grid.add_widget(button)
         self.set_quality(choices[0])
-        self.show(title[:80] + "\nPick a quality, then tap Download", WHITE)
+        self.show("Pick a quality, then tap Download", GREY)
 
     def set_quality(self, choice):
         self.quality = choice
@@ -384,6 +525,7 @@ class Root(BoxLayout):
             return
         self.checking = True
         self.quality = None
+        self.card.hide()
         self.show_hint("Checking the video...")
         self.show("", GREY)
         self.video_btn.disabled = self.audio_btn.disabled = True
@@ -397,8 +539,13 @@ class Root(BoxLayout):
             with yt_dlp.YoutubeDL(options) as ydl:
                 info = ydl.extract_info(url, download=False)
             choices = build_choices(info)
-            title = info.get("title") or "Video"
-            Clock.schedule_once(lambda _dt: self.show_choices(url, title, choices))
+            site = (info.get("extractor_key") or "").replace("Instagram", "Instagram ")
+            parts = [info.get("uploader") or info.get("channel") or site.strip(),
+                     duration_text(info.get("duration"))]
+            meta = {"title": (info.get("title") or "Video").strip()[:120],
+                    "meta": "  •  ".join(p for p in parts if p),
+                    "thumb": info.get("thumbnail") if str(info.get("thumbnail", "")).startswith("http") else ""}
+            Clock.schedule_once(lambda _dt: self.show_choices(url, meta, choices))
         except Exception as exc:  # noqa: BLE001
             message = self.clean_error(exc)
             Clock.schedule_once(lambda _dt: self.check_failed(message))
