@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Video Downloader (TikTok, Instagram, YouTube, Facebook) - Android app (Kivy)."""
 
+import html as htmllib
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import ssl
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
 from pathlib import Path
 
@@ -43,9 +45,9 @@ if platform == "android":
     sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "3.7"
+__version__ = "4.1"
 # ---- Ads (AdMob rewarded ad unlocks the top qualities) ----
-USE_TEST_ADS = True            # True = Google's test ad. Set False for real ads when you release
+USE_TEST_ADS = False           # True = Google's test ad (pays nothing). False = real ads
 AD_UNIT_REAL = "ca-app-pub-7380989441923126/4995344091"
 AD_UNIT_TEST = "ca-app-pub-3940256099942544/5224354917"   # official Google test unit
 PREMIUM_FROM = 1080            # this quality and above needs an ad
@@ -70,6 +72,68 @@ SITES = (("TikTok", "#25F4EE"), ("Instagram", "#E1306C"),
          ("YouTube", "#FF4444"), ("Facebook", "#4C8DF6"))
 
 LINK = re.compile(r"https?://[^\s/]*(?:tiktok\.com|instagram\.com|youtube\.com|youtu\.be|facebook\.com|fb\.watch|fb\.com)/\S+")
+
+
+IMAGE_TYPES = {"jpg", "jpeg", "png", "webp", "heic", "avif"}
+PHONE_AGENT = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+
+
+def preload_engine():
+    """Import the slow parts of yt-dlp in the background so the first check is fast."""
+    try:
+        import yt_dlp
+        from yt_dlp.extractor import gen_extractor_classes
+        gen_extractor_classes()
+        yt_dlp.YoutubeDL({"quiet": True, "cachedir": False}).close()
+    except Exception:  # noqa: BLE001 - only an optimisation
+        pass
+
+
+def image_urls(info):
+    """Highest quality pictures found in a yt-dlp result (photo posts, carousels, or the cover)."""
+    photos, covers = [], []
+    for item in (info.get("entries") or [info]):
+        if not item:
+            continue
+        formats = item.get("formats") or []
+        picture = next((f.get("url") for f in reversed(formats)
+                        if str(f.get("ext", "")).lower() in IMAGE_TYPES and f.get("url")), None)
+        if not picture and not formats and str(item.get("ext", "")).lower() in IMAGE_TYPES:
+            picture = item.get("url")
+        if picture:
+            photos.append(picture)
+        thumbs = [t for t in (item.get("thumbnails") or []) if str(t.get("url", "")).startswith("http")]
+        cover = (thumbs[-1]["url"] if thumbs else item.get("thumbnail")) or ""
+        if cover.startswith("http"):
+            covers.append(cover)
+    return list(dict.fromkeys(photos or covers))
+
+
+def scrape_images(url):
+    """Fallback for posts yt-dlp can't read (TikTok photo posts, Facebook photos...):
+    read the public page and take the full size pictures from it."""
+    request = urllib.request.Request(url, headers={"User-Agent": PHONE_AGENT, "Accept-Language": "en-US,en;q=0.9"})
+    context = ssl.create_default_context(cafile=certifi.where())
+    with urllib.request.urlopen(request, timeout=25, context=context) as reply:
+        page = reply.read(4_000_000).decode("utf-8", "ignore")
+    found = []
+    for match in re.finditer(r'"imageURL":\{"urlList":\["([^"]+)"', page):  # TikTok photo slideshow
+        try:
+            found.append(json.loads('"' + match.group(1) + '"'))
+        except ValueError:
+            pass
+    if not found:
+        for tag in re.findall(r"<meta[^>]+>", page):
+            if re.search(r'(?:property|name)=["\'](?:og:image(?::secure_url)?|twitter:image)["\']', tag):
+                content = re.search(r'content=["\']([^"\']+)', tag)
+                if content:
+                    found.append(htmllib.unescape(content.group(1)))
+    return list(dict.fromkeys(u for u in found if u.startswith("http")))
+
+
+class DownloadStopped(Exception):
+    """Raised inside the download when the user taps Cancel."""
 
 
 def rounded(widget, color, radius=16):
@@ -288,7 +352,9 @@ class AdManager:
         self.listener = None
         self.loaded = False
         self.pending = None
+        self.status = "starting"     # last thing that happened, shown on screen for debugging
         if platform != "android":
+            self.status = "not android"
             return
         try:
             from jnius import autoclass
@@ -296,8 +362,9 @@ class AdManager:
             self.listener = AdListener(self.on_event)
             self.helper.init(activity)
             self.load()
-        except Exception:  # noqa: BLE001 - ads are optional
+        except Exception as exc:  # noqa: BLE001 - ads are optional
             self.helper = None
+            self.status = "init failed: " + (str(exc) or type(exc).__name__)[:140]
 
     @property
     def enabled(self):
@@ -307,22 +374,25 @@ class AdManager:
         if not self.helper:
             return
         unit = AD_UNIT_TEST if USE_TEST_ADS else AD_UNIT_REAL
+        self.status = "loading"
         try:
             self.helper.load(self.activity, unit, self.listener)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            self.status = "load call failed: " + (str(exc) or type(exc).__name__)[:140]
 
     def show(self, callback):
         """callback("rewarded" | "skipped" | "unavailable")"""
         if not self.helper or not self.loaded:
-            self.load()
+            if self.helper:
+                self.load()
             callback("unavailable")
             return
         self.pending = callback
         try:
             self.helper.show(self.activity, self.listener)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             self.pending = None
+            self.status = "show call failed: " + (str(exc) or type(exc).__name__)[:140]
             callback("unavailable")
 
     def finish(self, result):
@@ -333,8 +403,10 @@ class AdManager:
     def on_event(self, name, info):
         if name == "loaded":
             self.loaded = True
+            self.status = "ready"
         elif name == "load_failed":
             self.loaded = False
+            self.status = "no ad: " + info[:140]
             Clock.schedule_once(self.load, 45)   # try again a bit later
         elif name == "dismissed":
             self.loaded = False
@@ -342,8 +414,9 @@ class AdManager:
             self.finish("rewarded" if info == "1" else "skipped")
         elif name in ("show_failed", "not_ready"):
             self.loaded = False
-            self.load()
             self.finish("unavailable")
+            self.status = name + ": " + info[:140]
+            Clock.schedule_once(self.load, 1)
 
 
 class Chip(Label):
@@ -467,6 +540,13 @@ class Root(BoxLayout):
         self.choices = []
         self.info_url = None     # link the choices belong to
         self.checking = False
+        self.checked_url = None  # link being / last checked
+        self.failed_url = None   # link whose check failed (not retried automatically)
+        self.check_cache = {}    # link -> (meta, choices, info): checking it again is instant
+        # check the link as soon as it is pasted or typed (short pause after the last key)
+        self.url.bind(text=self.on_url_text)
+        # load the heavy download engine now, while the user is still pasting the link
+        threading.Thread(target=preload_engine, daemon=True).start()
         self.quality_btns = []
         scroll = ScrollView(size_hint_y=None, height=dp(124), do_scroll_x=False)
         self.grid = GridLayout(cols=3, spacing=dp(9), size_hint_y=None, padding=[0, 0, 0, dp(2)])
@@ -484,6 +564,24 @@ class Root(BoxLayout):
                                      color=BG, size_hint_y=None, height=dp(56))
         self.audio_btn.bind(on_release=lambda *_: self.start(audio=True))
         self.add_widget(self.audio_btn)
+
+        self.image_btn = RoundButton(GOLD, text="Download Image", color=BG, size_hint_y=None, height=dp(56))
+        self.image_btn.bind(on_release=self.start_images)
+        self.add_widget(self.image_btn)
+
+        # Pause / Cancel row: only visible while a download is running
+        self.paused = False
+        self.cancelled = False
+        self.controls = BoxLayout(size_hint_y=None, height=0, opacity=0, spacing=dp(10))
+        self.pause_btn = RoundButton(GOLD, text="Pause", color=BG, size_hint_y=None, height=dp(48),
+                                     font_size=sp(15))
+        self.pause_btn.bind(on_release=self.toggle_pause)
+        self.cancel_btn = RoundButton(PINK, text="Cancel", color=WHITE, size_hint_y=None, height=dp(48),
+                                      font_size=sp(15))
+        self.cancel_btn.bind(on_release=self.cancel_download)
+        self.controls.add_widget(self.pause_btn)
+        self.controls.add_widget(self.cancel_btn)
+        self.add_widget(self.controls)
 
         self.progress = ProgressLine()
         self.add_widget(self.progress)
@@ -578,10 +676,17 @@ class Root(BoxLayout):
         hint = text_label(text, 13, GREY, height=56)
         self.grid.add_widget(hint)
 
+    def recheck_if_changed(self):
+        """The link was edited while we were checking the old one."""
+        match = LINK.search(self.url.text)
+        if match and match.group(0) != self.checked_url:
+            Clock.schedule_once(lambda _dt: self.check_link(), 0.1)
+
     def show_choices(self, url, meta, choices):
         self.checking = False
+        self.recheck_if_changed()
         self.info_url, self.choices = url, choices
-        self.video_btn.disabled = self.audio_btn.disabled = False
+        self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = False
         self.card.show(meta["title"], meta["meta"], meta["thumb"])
         if not choices:
             self.quality = None
@@ -598,7 +703,10 @@ class Root(BoxLayout):
             self.quality_btns.append((choice, button))
             self.grid.add_widget(button)
         self.set_quality(choices[0])
-        self.show("Pick a quality, then tap Download", GREY)
+        ad_note = ""
+        if self.ads and any(c["height"] >= PREMIUM_FROM for c in choices):
+            ad_note = "\nAd: " + self.ads.status
+        self.show("Pick a quality, then tap Download" + ad_note, GREY)
 
     def needs_ad(self, choice):
         return bool(choice and self.ads and self.ads.enabled and choice["height"] >= PREMIUM_FROM)
@@ -612,6 +720,16 @@ class Root(BoxLayout):
         self.url.text = (Clipboard.paste() or "").strip()
         self.check_link()
 
+    def on_url_text(self, *_):
+        Clock.unschedule(self.auto_check)
+        if LINK.search(self.url.text):
+            Clock.schedule_once(self.auto_check, 0.6)
+
+    def auto_check(self, *_):
+        match = LINK.search(self.url.text)
+        if match and match.group(0) != self.failed_url:
+            self.check_link()
+
     def check_link(self, *_):
         match = LINK.search(self.url.text)
         if not match:
@@ -620,28 +738,42 @@ class Root(BoxLayout):
         url = match.group(0)
         if self.checking or url == self.info_url:
             return
+        self.checked_url = url
+        self.failed_url = None
         self.checking = True
         self.quality = None
         self.card.hide()
         self.show_hint("Checking the video...")
         self.show("", GREY)
-        self.video_btn.disabled = self.audio_btn.disabled = True
+        self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = True
         threading.Thread(target=self.fetch_info, args=(url,), daemon=True).start()
 
     def fetch_info(self, url):
         try:
-            import yt_dlp
-            options = {"noplaylist": True, "noprogress": True, "quiet": True,
-                       "skip_download": True, "retries": 3}
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(url, download=False)
-            choices = build_choices(info)
-            site = (info.get("extractor_key") or "").replace("Instagram", "Instagram ")
-            parts = [info.get("uploader") or info.get("channel") or site.strip(),
-                     duration_text(info.get("duration"))]
-            meta = {"title": (info.get("title") or "Video").strip()[:120],
-                    "meta": "  •  ".join(p for p in parts if p),
-                    "thumb": info.get("thumbnail") if str(info.get("thumbnail", "")).startswith("http") else ""}
+            if url in self.check_cache:  # seen before: no waiting
+                meta, choices, info = self.check_cache[url]
+            else:
+                import yt_dlp
+                # only what is needed to list the qualities: no cache files, no subtitles,
+                # no extra manifests, one quick try
+                options = {"noplaylist": True, "noprogress": True, "quiet": True, "no_warnings": True,
+                           "skip_download": True, "retries": 1, "extractor_retries": 1,
+                           "socket_timeout": 15, "cachedir": False,
+                           "writesubtitles": False, "writeautomaticsub": False,
+                           "extractor_args": {"youtube": {"skip": ["hls", "translated_subs"]}}}
+                with yt_dlp.YoutubeDL(options) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                choices = build_choices(info)
+                site = (info.get("extractor_key") or "").replace("Instagram", "Instagram ")
+                parts = [info.get("uploader") or info.get("channel") or site.strip(),
+                         duration_text(info.get("duration"))]
+                meta = {"title": (info.get("title") or "Video").strip()[:120],
+                        "meta": "  •  ".join(p for p in parts if p),
+                        "thumb": info.get("thumbnail") if str(info.get("thumbnail", "")).startswith("http") else ""}
+                if len(self.check_cache) >= 20:
+                    self.check_cache.pop(next(iter(self.check_cache)))
+                self.check_cache[url] = (meta, choices, info)
+            self.info_cache = (url, info)
             Clock.schedule_once(lambda _dt: self.show_choices(url, meta, choices))
         except Exception as exc:  # noqa: BLE001
             message = self.clean_error(exc)
@@ -650,8 +782,10 @@ class Root(BoxLayout):
     def check_failed(self, message):
         self.checking = False
         self.info_url = None
-        self.video_btn.disabled = self.audio_btn.disabled = False
-        self.show_hint("Could not read the qualities")
+        self.failed_url = self.checked_url
+        self.recheck_if_changed()
+        self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = False
+        self.show_hint("No video qualities here. If it is a photo post, tap Download Image")
         self.show("Failed: " + message, PINK)
 
     @staticmethod
@@ -676,7 +810,7 @@ class Root(BoxLayout):
         url = match.group(0)
         choice = None if audio or url != self.info_url else self.quality
         if self.needs_ad(choice) and (url, choice["height"]) not in self.unlocked:
-            self.video_btn.disabled = self.audio_btn.disabled = True
+            self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = True
             self.show("Watch a short ad to unlock this quality...", GOLD)
             self.ads.show(lambda result: self.after_ad(result, url, audio, choice))
             return
@@ -684,23 +818,110 @@ class Root(BoxLayout):
 
     def after_ad(self, result, url, audio, choice):
         if result == "skipped":  # closed before the end: no reward
-            self.video_btn.disabled = self.audio_btn.disabled = False
+            self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = False
             self.show("Watch the whole ad to unlock " + choice["label"] + ", or pick a lower quality", PINK)
             return
         if result == "rewarded":
             self.unlocked.add((url, choice["height"]))
-        # "unavailable" (no ad right now): don't block the user, just continue
+        if result == "unavailable":  # no ad right now: don't block the user, but say why
+            self.show("Ad unavailable (" + self.ads.status + "). Starting download...", GOLD)
+            Clock.schedule_once(lambda _dt: self.launch(url, audio, choice), 3)
+            return
         self.launch(url, audio, choice)
 
+    def set_controls(self, visible):
+        self.controls.height = dp(48) if visible else 0
+        self.controls.opacity = 1 if visible else 0
+        self.pause_btn.disabled = self.cancel_btn.disabled = not visible
+        self.pause_btn.text = "Pause"
+
+    def toggle_pause(self, *_):
+        self.paused = not self.paused
+        self.pause_btn.text = "Resume" if self.paused else "Pause"
+        self.show("Paused" if self.paused else "Downloading...", GOLD if self.paused else WHITE)
+
+    def cancel_download(self, *_):
+        self.cancelled = True
+        self.paused = False
+        self.pause_btn.disabled = self.cancel_btn.disabled = True
+        self.show("Cancelling...", GREY)
+
     def launch(self, url, audio, choice):
-        self.video_btn.disabled = self.audio_btn.disabled = True
+        self.paused = self.cancelled = False
+        self.set_controls(True)
+        self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = True
         self.progress.set(0)
         self.show("Starting...", GREY)
         cache = App.get_running_app().user_data_dir
         threading.Thread(target=self.work, args=(url, audio, cache, choice),
                          daemon=True).start()
 
+    def start_images(self, *_):
+        match = LINK.search(self.url.text)
+        if not match:
+            self.show("Paste a TikTok, Instagram, YouTube or Facebook link", PINK)
+            return
+        if self.checking:
+            self.show("Wait, checking the link...", GREY)
+            return
+        self.paused = self.cancelled = False
+        self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = True
+        self.progress.set(0)
+        self.show("Looking for pictures...", GREY)
+        cache = App.get_running_app().user_data_dir
+        threading.Thread(target=self.work_images, args=(match.group(0), cache), daemon=True).start()
+
+    def find_images(self, url):
+        found = []
+        try:
+            cached = getattr(self, "info_cache", None)
+            if cached and cached[0] == url:
+                info = cached[1]
+            else:
+                import yt_dlp
+                options = {"noplaylist": True, "noprogress": True, "quiet": True, "skip_download": True}
+                with yt_dlp.YoutubeDL(options) as ydl:
+                    info = ydl.extract_info(url, download=False)
+            found = image_urls(info)
+        except Exception:  # noqa: BLE001 - photo posts are often not "videos": read the page instead
+            pass
+        return found or scrape_images(url)
+
+    def work_images(self, url, cache):
+        try:
+            links = self.find_images(url)
+            if not links:
+                raise RuntimeError("No pictures found (the post may be private)")
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            context = ssl.create_default_context(cafile=certifi.where())
+            with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                for number, link in enumerate(links, 1):
+                    Clock.schedule_once(lambda _dt, n=number: self.show(f"Saving picture {n} of {len(links)}...", WHITE))
+                    request = urllib.request.Request(link, headers={"User-Agent": PHONE_AGENT})
+                    with urllib.request.urlopen(request, timeout=30, context=context) as reply:
+                        kind = (reply.headers.get("Content-Type") or "").lower()
+                        data = reply.read()
+                    ext = next((e for k, e in (("jpeg", ".jpg"), ("png", ".png"), ("webp", ".webp"),
+                                               ("heic", ".heic"), ("avif", ".avif")) if k in kind), None)
+                    if not ext:
+                        guess = re.search(r"\.(jpe?g|png|webp|heic|avif)(?:\?|$)", link, re.I)
+                        ext = "." + guess.group(1).lower().replace("jpeg", "jpg") if guess else ".jpg"
+                    path = Path(tmp) / f"image_{stamp}_{number}{ext}"
+                    path.write_bytes(data)
+                    self.save_to_downloads(path)
+                    Clock.schedule_once(lambda _dt, n=number: self.progress.set(n / len(links)))
+            word = "picture" if len(links) == 1 else "pictures"
+            self.finish(f"Done! {len(links)} {word} saved in your Download folder", CYAN, 1)
+        except Exception as exc:  # noqa: BLE001
+            self.finish("Failed: " + self.clean_error(exc), PINK, 0)
+
     def hook(self, data):
+        if self.cancelled:
+            raise DownloadStopped()
+        while self.paused:           # hold the download here until Resume or Cancel
+            time.sleep(0.2)
+            if self.cancelled:
+                raise DownloadStopped()
         if data.get("status") != "downloading":
             return
         total = data.get("total_bytes") or data.get("total_bytes_estimate")
@@ -746,6 +967,9 @@ class Root(BoxLayout):
         try:
             with tempfile.TemporaryDirectory(dir=cache) as tmp:
                 self.download(url, audio, tmp, choice)
+                if self.cancelled:
+                    raise DownloadStopped()
+                Clock.schedule_once(lambda _dt: self.set_controls(False))
                 groups = {}  # files that belong to the same video
                 for f in sorted(Path(tmp).iterdir()):
                     if f.is_file():
@@ -755,6 +979,8 @@ class Root(BoxLayout):
                 for name, files in groups.items():
                     self.save_to_downloads(self.prepare(Path(tmp) / name, files, audio))
             self.finish("Done! Saved in your Download folder", CYAN, 1)
+        except DownloadStopped:
+            self.finish("Download cancelled", GREY, 0)
         except Exception as exc:  # noqa: BLE001
             self.finish("Failed: " + self.clean_error(exc), PINK, 0)
         finally:
@@ -825,7 +1051,8 @@ class Root(BoxLayout):
             return
 
         # Android 10+: save through MediaStore
-        mime = {".m4a": "audio/mp4", ".webm": "video/webm"}.get(src.suffix, "video/mp4")
+        mime = {".m4a": "audio/mp4", ".webm": "video/webm", ".jpg": "image/jpeg", ".png": "image/png",
+                ".webp": "image/webp", ".heic": "image/heic", ".avif": "image/avif"}.get(src.suffix, "video/mp4")
         columns = self.android["columns"]
         values = self.android["values"]()
         values.put(columns.DISPLAY_NAME, src.name)
@@ -844,13 +1071,14 @@ class Root(BoxLayout):
         self.status.color = color
 
     def show_progress(self, part):
-        if self.video_btn.disabled:
+        if self.video_btn.disabled and not self.paused and not self.cancelled:
             self.progress.set(part)
             self.show(f"Downloading... {int(part * 100)}%", WHITE)
 
     def finish(self, text, color, value):
         def update(_dt):
-            self.video_btn.disabled = self.audio_btn.disabled = False
+            self.set_controls(False)
+            self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = False
             self.progress.set(value)
             self.show(text, color)
 
