@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -46,7 +47,7 @@ if platform == "android":
     sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "4.5"
+__version__ = "4.6"
 # ---- Ads (AdMob rewarded ad unlocks the top qualities) ----
 USE_TEST_ADS = False           # True = Google's test ad (pays nothing). False = real ads
 AD_UNIT_REAL = "ca-app-pub-7380989441923126/4995344091"
@@ -113,26 +114,94 @@ def image_urls(info):
     return list(dict.fromkeys(photos or covers))
 
 
-def scrape_images(url):
-    """Fallback for posts yt-dlp can't read (TikTok photo posts, Facebook photos...):
-    read the public page and take the full size pictures from it."""
-    request = urllib.request.Request(url, headers={"User-Agent": PHONE_AGENT, "Accept-Language": "en-US,en;q=0.9"})
+CRAWLER_AGENT = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
+DESKTOP_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                 "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+
+
+def fetch_page(url, agent):
+    """Return (final address after redirects, page text)."""
+    request = urllib.request.Request(url, headers={"User-Agent": agent, "Accept-Language": "en-US,en;q=0.9"})
     context = ssl.create_default_context(cafile=certifi.where())
     with urllib.request.urlopen(request, timeout=25, context=context) as reply:
-        page = reply.read(4_000_000).decode("utf-8", "ignore")
+        return reply.geturl(), reply.read(4_000_000).decode("utf-8", "ignore")
+
+
+def unique_pictures(urls):
+    """Drop repeats (same picture with different size parameters)."""
+    seen, result = set(), []
+    for link in urls:
+        key = link.split("?")[0]
+        if link.startswith("http") and key not in seen:
+            seen.add(key)
+            result.append(link)
+    return result
+
+
+def instagram_images(url):
+    """Pictures of a public Instagram post, through the post's embed page (no login needed)."""
+    final = url
+    try:
+        final = fetch_page(url, PHONE_AGENT)[0]  # a /share/ link redirects to the real post
+    except Exception:  # noqa: BLE001
+        pass
+    code = None
+    for text in (urllib.parse.unquote(final), urllib.parse.unquote(url)):
+        match = re.search(r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]{5,})", text)
+        if match:
+            code = match.group(1)
+            break
+    if not code:
+        return []
     found = []
-    for match in re.finditer(r'"imageURL":\{"urlList":\["([^"]+)"', page):  # TikTok photo slideshow
+    for path in ("embed/captioned/", "embed/"):
         try:
-            found.append(json.loads('"' + match.group(1) + '"'))
-        except ValueError:
-            pass
-    if not found:
-        for tag in re.findall(r"<meta[^>]+>", page):
-            if re.search(r'(?:property|name)=["\'](?:og:image(?::secure_url)?|twitter:image)["\']', tag):
-                content = re.search(r'content=["\']([^"\']+)', tag)
-                if content:
-                    found.append(htmllib.unescape(content.group(1)))
-    return list(dict.fromkeys(u for u in found if u.startswith("http")))
+            page = fetch_page(f"https://www.instagram.com/p/{code}/{path}", DESKTOP_AGENT)[1]
+        except Exception:  # noqa: BLE001
+            continue
+        for match in re.finditer(r'"display_url"\s*:\s*"([^"]+)"', page):
+            try:
+                found.append(json.loads('"' + match.group(1) + '"'))
+            except ValueError:
+                pass
+        if not found:
+            for tag in re.findall(r"<img[^>]+>", page):
+                if "EmbeddedMediaImage" in tag:
+                    source = re.search(r'src=["\']([^"\']+)', tag)
+                    if source:
+                        found.append(htmllib.unescape(source.group(1)))
+        if found:
+            break
+    return unique_pictures(found)
+
+
+def scrape_images(url):
+    """Fallback for posts yt-dlp can't read (Instagram photos, TikTok photo posts, Facebook photos...):
+    read the public page and take the full size pictures from it."""
+    if "instagram.com" in url:
+        found = instagram_images(url)
+        if found:
+            return found
+    found = []
+    for agent in (PHONE_AGENT, CRAWLER_AGENT):  # some sites show the picture tags only to link previews
+        try:
+            page = fetch_page(url, agent)[1]
+        except Exception:  # noqa: BLE001
+            continue
+        for match in re.finditer(r'"imageURL":\{"urlList":\["([^"]+)"', page):  # TikTok photo slideshow
+            try:
+                found.append(json.loads('"' + match.group(1) + '"'))
+            except ValueError:
+                pass
+        if not found:
+            for tag in re.findall(r"<meta[^>]+>", page):
+                if re.search(r'(?:property|name)=["\'](?:og:image(?::secure_url)?|twitter:image)["\']', tag):
+                    content = re.search(r'content=["\']([^"\']+)', tag)
+                    if content:
+                        found.append(htmllib.unescape(content.group(1)))
+        if found:
+            break
+    return unique_pictures(found)
 
 
 class DownloadStopped(Exception):
@@ -947,7 +1016,7 @@ class Root(BoxLayout):
         try:
             links = self.find_images(url)
             if not links:
-                raise RuntimeError("No pictures found (the post may be private)")
+                raise RuntimeError("No pictures found (the post may be private, or the site asked for a login)")
             stamp = time.strftime("%Y%m%d_%H%M%S")
             context = ssl.create_default_context(cafile=certifi.where())
             with tempfile.TemporaryDirectory(dir=cache) as tmp:
