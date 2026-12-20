@@ -18,6 +18,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: Cache build tools (Android SDK/NDK and compiled libraries)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            .buildozer
+          key: buildozer-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            buildozer-${{ runner.os }}-
       - name: Install system packages
         run: |
           sudo apt-get update
