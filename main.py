@@ -24,14 +24,15 @@ from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
 from kivy.core.window import Window
-from kivy.graphics import Color, Ellipse, Line, RoundedRectangle
+from kivy.graphics import Color, Ellipse, Line, Rectangle, RoundedRectangle
 from kivy.graphics.texture import Texture
 from kivy.metrics import dp, sp
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.anchorlayout import AnchorLayout
 from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.gridlayout import GridLayout
-from kivy.uix.image import AsyncImage
+from kivy.uix.image import AsyncImage, Image
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
@@ -45,7 +46,7 @@ if platform == "android":
     sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "4.1"
+__version__ = "4.4"
 # ---- Ads (AdMob rewarded ad unlocks the top qualities) ----
 USE_TEST_ADS = False           # True = Google's test ad (pays nothing). False = real ads
 AD_UNIT_REAL = "ca-app-pub-7380989441923126/4995344091"
@@ -65,6 +66,8 @@ WHITE = hex_color("#FFFFFF")
 GREY = hex_color("#8E8EA8")
 GOLD = hex_color("#E8C468")
 PINK_DARK = hex_color("#C41E48")
+GOLD_LIGHT = hex_color("#F1D587")
+GOLD_DARK = hex_color("#D9B24A")
 CYAN_DARK = hex_color("#12B5B0")
 LINE = hex_color("#26263A")
 
@@ -258,6 +261,48 @@ def text_label(text, size, color, font=REGULAR, height=None):
         label.size_hint_y = None
         label.height = dp(height)
     return label
+
+
+class FadeLine(Widget):
+    """Thin line that fades in from the background colour into gold (or the other way round)."""
+
+    def __init__(self, fade_in=True, **kwargs):
+        super().__init__(size_hint_y=None, height=dp(1.5), **kwargs)
+        ends = (BG, GOLD) if fade_in else (GOLD, BG)
+        with self.canvas:
+            Color(1, 1, 1, 1)
+            self.rect = Rectangle(texture=gradient(*ends, vertical=False))
+        self.bind(pos=self.redraw, size=self.redraw)
+
+    def redraw(self, *_):
+        self.rect.pos, self.rect.size = self.pos, self.size
+
+
+class SignatureBlock(BoxLayout):
+    """Gold divider with a diamond, a small DEVELOPER label and the name in a glowing signature."""
+
+    def __init__(self, **kwargs):
+        super().__init__(orientation="vertical", size_hint_y=None, height=dp(112), spacing=dp(2), **kwargs)
+        row = BoxLayout(size_hint_y=None, height=dp(16), spacing=dp(10))
+        for widget in (FadeLine(True, pos_hint={"center_y": .5}),
+                       Label(text="\u25c6", font_name="DejaVuSans.ttf", font_size=sp(11), color=GOLD,
+                             size_hint=(None, 1), width=dp(16)),
+                       FadeLine(False, pos_hint={"center_y": .5})):
+            row.add_widget(widget)
+        self.add_widget(row)
+        self.add_widget(text_label("D E V E L O P E R", 10, GREY, BOLD, height=22))
+        name = FloatLayout()
+        for offset, tint in ((dp(2), (GOLD[0], GOLD[1], GOLD[2], 0.22)), (0, GOLD)):  # soft glow, then the name
+            label = Label(text="Mohamed Ayman", font_name=SIGNATURE, font_size=sp(46), color=tint,
+                          halign="center", valign="middle")
+            label.bind(size=lambda w, s: setattr(w, "text_size", s))
+            label.pos_hint = {"x": 0, "y": 0}
+            label.size_hint = (1, 1)
+            if offset:
+                label.pos_hint = {"x": 0, "y": -0.02}
+                label.font_size = sp(47)
+            name.add_widget(label)
+        self.add_widget(name)
 
 
 class RoundButton(ButtonBehavior, Label):
@@ -560,14 +605,17 @@ class Root(BoxLayout):
         self.video_btn.bind(on_release=lambda *_: self.start(audio=False))
         self.add_widget(self.video_btn)
 
-        self.audio_btn = RoundButton(CYAN, grad=(CYAN, CYAN_DARK), text="Download Audio Only",
-                                     color=BG, size_hint_y=None, height=dp(56))
+        # audio and image side by side under the big video button
+        second_row = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(10))
+        self.audio_btn = RoundButton(CYAN, grad=(CYAN, CYAN_DARK), text="Audio Only",
+                                     color=BG, font_size=sp(15))
         self.audio_btn.bind(on_release=lambda *_: self.start(audio=True))
-        self.add_widget(self.audio_btn)
-
-        self.image_btn = RoundButton(GOLD, text="Download Image", color=BG, size_hint_y=None, height=dp(56))
+        self.image_btn = RoundButton(GOLD, grad=(GOLD_LIGHT, GOLD_DARK), text="Image",
+                                     color=BG, font_size=sp(15))
         self.image_btn.bind(on_release=self.start_images)
-        self.add_widget(self.image_btn)
+        second_row.add_widget(self.audio_btn)
+        second_row.add_widget(self.image_btn)
+        self.add_widget(second_row)
 
         # Pause / Cancel row: only visible while a download is running
         self.paused = False
@@ -589,8 +637,7 @@ class Root(BoxLayout):
         self.add_widget(self.status)
 
         self.add_widget(Widget())
-        self.add_widget(text_label("Developer", 12, GREY, height=18))
-        self.add_widget(text_label("Mohamed Ayman", 36, GOLD, SIGNATURE, height=52))
+        self.add_widget(SignatureBlock())
 
         self.android = None
         self.ads = None
@@ -1085,6 +1132,47 @@ class Root(BoxLayout):
         Clock.schedule_once(update)
 
 
+class Intro(FloatLayout):
+    """Opening screen: the gold emblem and the name fade in, then the app appears. Tap to skip."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        with self.canvas.before:
+            Color(*BG)
+            self.bg = Rectangle()
+        self.bind(pos=self.redraw, size=self.redraw)
+        self.done = False
+        start = dp(140)
+        self.logo = Image(source="emblem.png", size_hint=(None, None), size=(start, start),
+                          pos_hint={"center_x": .5, "center_y": .58}, opacity=0)
+        self.name = Label(text="Mohamed Ayman", font_name=SIGNATURE, font_size=sp(52), color=GOLD,
+                          size_hint=(1, None), height=dp(80), pos_hint={"center_x": .5, "center_y": .38}, opacity=0)
+        self.tag = Label(text="V I D E O   D O W N L O A D E R", font_name=BOLD, font_size=sp(11), color=GREY,
+                         size_hint=(1, None), height=dp(24), pos_hint={"center_x": .5, "center_y": .30}, opacity=0)
+        for widget in (self.logo, self.name, self.tag):
+            self.add_widget(widget)
+        big = dp(200)
+        Animation(opacity=1, width=big, height=big, d=0.9, t="out_cubic").start(self.logo)
+        Clock.schedule_once(lambda _dt: Animation(opacity=1, d=0.6).start(self.name), 0.45)
+        Clock.schedule_once(lambda _dt: Animation(opacity=1, d=0.6).start(self.tag), 0.8)
+        Clock.schedule_once(self.finish, 2.4)
+
+    def redraw(self, *_):
+        self.bg.pos, self.bg.size = self.pos, self.size
+
+    def on_touch_down(self, touch):
+        self.finish()
+        return True
+
+    def finish(self, *_):
+        if self.done:
+            return
+        self.done = True
+        fade = Animation(opacity=0, d=0.5)
+        fade.bind(on_complete=lambda *_a: self.parent and self.parent.remove_widget(self))
+        fade.start(self)
+
+
 class TikTokApp(App):
     title = "Video Downloader"
 
@@ -1101,7 +1189,10 @@ class TikTokApp(App):
         Window.bind(height=fit)
         scroll.add_widget(root)
         fit()
-        return scroll
+        host = FloatLayout()
+        host.add_widget(scroll)
+        host.add_widget(Intro())
+        return host
 
 
 if __name__ == "__main__":
