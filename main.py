@@ -46,7 +46,7 @@ if platform == "android":
     sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "4.4"
+__version__ = "4.5"
 # ---- Ads (AdMob rewarded ad unlocks the top qualities) ----
 USE_TEST_ADS = False           # True = Google's test ad (pays nothing). False = real ads
 AD_UNIT_REAL = "ca-app-pub-7380989441923126/4995344091"
@@ -512,7 +512,14 @@ class InfoCard(BoxLayout):
     def outline(self, *_):
         self.edge.rounded_rectangle = (self.x, self.y, self.width, self.height, dp(16))
 
+    @staticmethod
+    def pick_font(text, normal):
+        """Poppins has no Arabic/other scripts (they show as boxes): use DejaVu for those."""
+        return "DejaVuSans.ttf" if any(ord(ch) > 0x24F for ch in text) else normal
+
     def show(self, title, meta, thumb):
+        self.title.font_name = self.pick_font(title, BOLD)
+        self.meta.font_name = self.pick_font(meta, REGULAR)
         self.title.text, self.meta.text = title, meta
         self.thumb.opacity = 0
         self.thumb.source = thumb or ""
@@ -594,7 +601,7 @@ class Root(BoxLayout):
         threading.Thread(target=preload_engine, daemon=True).start()
         self.quality_btns = []
         scroll = ScrollView(size_hint_y=None, height=dp(124), do_scroll_x=False)
-        self.grid = GridLayout(cols=3, spacing=dp(9), size_hint_y=None, padding=[0, 0, 0, dp(2)])
+        self.grid = GridLayout(cols=3, spacing=dp(9), size_hint_y=None, padding=[0, dp(3), 0, dp(3)])
         self.grid.bind(minimum_height=self.grid.setter("height"))
         scroll.add_widget(self.grid)
         self.add_widget(scroll)
@@ -620,7 +627,7 @@ class Root(BoxLayout):
         # Pause / Cancel row: only visible while a download is running
         self.paused = False
         self.cancelled = False
-        self.controls = BoxLayout(size_hint_y=None, height=0, opacity=0, spacing=dp(10))
+        self.controls = BoxLayout(size_hint_y=None, height=dp(48), opacity=0.45, spacing=dp(10))
         self.pause_btn = RoundButton(GOLD, text="Pause", color=BG, size_hint_y=None, height=dp(48),
                                      font_size=sp(15))
         self.pause_btn.bind(on_release=self.toggle_pause)
@@ -630,6 +637,7 @@ class Root(BoxLayout):
         self.controls.add_widget(self.pause_btn)
         self.controls.add_widget(self.cancel_btn)
         self.add_widget(self.controls)
+        self.set_controls(False)
 
         self.progress = ProgressLine()
         self.add_widget(self.progress)
@@ -709,6 +717,7 @@ class Root(BoxLayout):
             "output": autoclass("android.media.MediaMuxer$OutputFormat"),
             "info": autoclass("android.media.MediaCodec$BufferInfo"),
             "buffer": autoclass("java.nio.ByteBuffer"),
+            "images": autoclass("android.provider.MediaStore$Images$Media"),
         }
         if sdk >= 29:
             self.android["downloads"] = autoclass("android.provider.MediaStore$Downloads")
@@ -877,8 +886,8 @@ class Root(BoxLayout):
         self.launch(url, audio, choice)
 
     def set_controls(self, visible):
-        self.controls.height = dp(48) if visible else 0
-        self.controls.opacity = 1 if visible else 0
+        self.controls.height = dp(48)          # always shown; dimmed while nothing is downloading
+        self.controls.opacity = 1 if visible else 0.45
         self.pause_btn.disabled = self.cancel_btn.disabled = not visible
         self.pause_btn.text = "Pause"
 
@@ -955,10 +964,10 @@ class Root(BoxLayout):
                         ext = "." + guess.group(1).lower().replace("jpeg", "jpg") if guess else ".jpg"
                     path = Path(tmp) / f"image_{stamp}_{number}{ext}"
                     path.write_bytes(data)
-                    self.save_to_downloads(path)
+                    self.save_image(path)
                     Clock.schedule_once(lambda _dt, n=number: self.progress.set(n / len(links)))
             word = "picture" if len(links) == 1 else "pictures"
-            self.finish(f"Done! {len(links)} {word} saved in your Download folder", CYAN, 1)
+            self.finish(f"Done! {len(links)} {word} saved in your Gallery (Pictures/Video Downloader)", CYAN, 1)
         except Exception as exc:  # noqa: BLE001
             self.finish("Failed: " + self.clean_error(exc), PINK, 0)
 
@@ -978,6 +987,8 @@ class Root(BoxLayout):
 
     def selectors(self, url, audio, choice=None):
         """Format choices to try, in order."""
+        if getattr(self, "force_single", False) and not audio:
+            return ["b"]   # one ready-made file: nothing to join
         if audio:
             return ["ba[ext=m4a]", "b"]
         if choice:  # the exact quality the user picked, then the best as a fallback
@@ -1010,21 +1021,36 @@ class Root(BoxLayout):
                 if number == len(choices) or "Requested format" not in str(exc):
                     raise
 
+    def run_download(self, url, audio, cache, choice):
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            self.download(url, audio, tmp, choice)
+            if self.cancelled:
+                raise DownloadStopped()
+            Clock.schedule_once(lambda _dt: self.set_controls(False))
+            groups = {}  # files that belong to the same video
+            for f in sorted(Path(tmp).iterdir()):
+                if f.is_file():
+                    groups.setdefault(f.name.rsplit(".f", 1)[0], []).append(f)
+            if not groups:
+                raise RuntimeError("Nothing was downloaded")
+            for name, files in groups.items():
+                self.save_to_downloads(self.prepare(Path(tmp) / name, files, audio))
+
     def work(self, url, audio, cache, choice=None):
+        self.force_single = False
         try:
-            with tempfile.TemporaryDirectory(dir=cache) as tmp:
-                self.download(url, audio, tmp, choice)
-                if self.cancelled:
-                    raise DownloadStopped()
-                Clock.schedule_once(lambda _dt: self.set_controls(False))
-                groups = {}  # files that belong to the same video
-                for f in sorted(Path(tmp).iterdir()):
-                    if f.is_file():
-                        groups.setdefault(f.name.rsplit(".f", 1)[0], []).append(f)
-                if not groups:
-                    raise RuntimeError("Nothing was downloaded")
-                for name, files in groups.items():
-                    self.save_to_downloads(self.prepare(Path(tmp) / name, files, audio))
+            try:
+                self.run_download(url, audio, cache, choice)
+            except DownloadStopped:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if audio or "muxer" not in str(exc).lower():
+                    raise
+                # this phone could not join picture + sound: get a single ready-made file instead
+                self.force_single = True
+                Clock.schedule_once(lambda _dt: self.show("Trying another version of this video...", GOLD))
+                Clock.schedule_once(lambda _dt: self.set_controls(True))
+                self.run_download(url, audio, cache, choice)
             self.finish("Done! Saved in your Download folder", CYAN, 1)
         except DownloadStopped:
             self.finish("Download cancelled", GREY, 0)
@@ -1044,7 +1070,11 @@ class Root(BoxLayout):
             if sound:
                 sound.rename(final)
                 return final
-            self.mux([(files[0], "audio/")], final)
+            try:
+                self.mux([(files[0], "audio/")], final)
+            except Exception:  # noqa: BLE001 - keep the original sound file if it can't be re-wrapped
+                final = base.with_name(base.name + files[0].suffix)
+                files[0].rename(final)
         elif picture and sound:
             self.mux([(picture, "video/"), (sound, "audio/")], final)
         else:
@@ -1087,6 +1117,38 @@ class Root(BoxLayout):
             extractor.advance()
         muxer.stop()
         muxer.release()
+
+    def save_image(self, src):
+        """Pictures go to Pictures/Video Downloader so they show up in the Gallery."""
+        if not self.android:  # testing on a computer
+            shutil.copy(src, Path.home() / "Pictures" / src.name)
+            return
+        if self.android["sdk"] < 29:
+            folder = Path("/storage/emulated/0/Pictures/Video Downloader")
+            folder.mkdir(parents=True, exist_ok=True)
+            dest = folder / src.name
+            shutil.copy(src, dest)
+            try:  # tell the Gallery about the new file
+                from jnius import autoclass
+                autoclass("android.media.MediaScannerConnection").scanFile(
+                    self.android["activity"], [str(dest)], None, None)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        mime = {".png": "image/png", ".webp": "image/webp", ".heic": "image/heic",
+                ".avif": "image/avif"}.get(src.suffix, "image/jpeg")
+        columns = self.android["columns"]
+        values = self.android["values"]()
+        values.put(columns.DISPLAY_NAME, src.name)
+        values.put(columns.MIME_TYPE, mime)
+        values.put(columns.RELATIVE_PATH, "Pictures/Video Downloader")
+        resolver = self.android["activity"].getContentResolver()
+        uri = resolver.insert(self.android["images"].EXTERNAL_CONTENT_URI, values)
+        if uri is None:
+            raise RuntimeError("Could not save the picture")
+        fd = resolver.openFileDescriptor(uri, "w").detachFd()
+        with os.fdopen(fd, "wb") as out, open(src, "rb") as source:
+            shutil.copyfileobj(source, out)
 
     def save_to_downloads(self, src):
         if not self.android:  # testing on a computer
