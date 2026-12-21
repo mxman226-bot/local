@@ -181,7 +181,7 @@ class CrashLogger(ExceptionHandler):
 ExceptionManager.add_handler(CrashLogger())
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "5.3"
+__version__ = "5.4"
 # ---- Ads (a Unity rewarded ad unlocks the top qualities) ----
 UNITY_GAME_ID = "800545856"            # from the Unity dashboard
 UNITY_PLACEMENT = "BP_Rewarded_Android"
@@ -2022,7 +2022,7 @@ class Intro(FloatLayout):
         self.bind(pos=self.redraw, size=self.redraw)
         self.done = False
         start = dp(140)
-        self.logo = Image(source="emblem.png", size_hint=(None, None), size=(start, start),
+        self.logo = Image(source="emblem.png" if os.path.exists("emblem.png") else "icon.png", size_hint=(None, None), size=(start, start),
                           pos_hint={"center_x": .5, "center_y": .58}, opacity=0)
         self.name = Label(text="Mohamed Ayman", font_name=SIGNATURE, font_size=sp(52), color=GOLD,
                           size_hint=(1, None), height=dp(80), pos_hint={"center_x": .5, "center_y": .38}, opacity=0)
