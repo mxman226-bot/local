@@ -181,12 +181,12 @@ class CrashLogger(ExceptionHandler):
 ExceptionManager.add_handler(CrashLogger())
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "5.2"
+__version__ = "5.3"
 # ---- Ads (a Unity rewarded ad unlocks the top qualities) ----
 UNITY_GAME_ID = "800545856"            # from the Unity dashboard
 UNITY_PLACEMENT = "BP_Rewarded_Android"
 UNITY_TEST = False
-PREMIUM_FROM = 1080            # this quality and above needs an ad
+PREMIUM_FROM = 720             # this quality and above needs an ad
 LATEST_URL = "https://api.github.com/repos/mxman226-bot/local/releases/latest"
 
 BOLD = "Poppins-Bold.ttf"
