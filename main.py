@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Video Downloader (TikTok, Instagram, YouTube, Facebook) - Android app (Kivy)."""
 
+import hashlib
 import html as htmllib
 import json
 import os
@@ -13,6 +14,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 import certifi
@@ -20,8 +22,126 @@ import certifi
 # Android needs to be told where the SSL certificates are
 os.environ["SSL_CERT_FILE"] = certifi.where()
 
+# ---- Files the app keeps (settings, history, log, downloaded engine) ----
+APP_DIR = Path(os.environ.get("ANDROID_PRIVATE") or (Path.home() / ".video_downloader"))
+try:
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    APP_DIR = Path(tempfile.gettempdir())
+LOG_FILE = APP_DIR / "app.log"
+SETTINGS_FILE = APP_DIR / "settings.json"
+HISTORY_FILE = APP_DIR / "history.json"
+ENGINE_FILE = APP_DIR / "engine" / "yt-dlp"      # newer yt-dlp downloaded from inside the app
+
+
+def log(message):
+    """Write a line to the app log (stdout is switched off on Android, so this is our only trace)."""
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 200_000:
+            LOG_FILE.write_text(LOG_FILE.read_text(errors="ignore")[-60_000:], encoding="utf-8")
+        with open(LOG_FILE, "a", encoding="utf-8") as out:
+            out.write(time.strftime("%Y-%m-%d %H:%M:%S ") + message + "\n")
+    except Exception:  # noqa: BLE001 - logging must never break the app
+        pass
+
+
+def log_error(where, exc):
+    import traceback
+    try:
+        trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-1500:]
+    except Exception:  # noqa: BLE001
+        trace = ""
+    log(f"ERROR in {where}: {exc!r}\n{trace}")
+
+
+def load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def save_json(path, data):
+    try:
+        Path(path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        log_error("save " + str(path), exc)
+
+
+# ---- Settings ----
+SETTING_DEFAULTS = {
+    "wifi_only": False,       # download only on Wi-Fi
+    "auto_paste": True,       # fill the link field from the clipboard when the app opens
+    "subtitles": False,       # also save subtitles (if the video has them)
+    "notify": True,           # notification when a download finishes in the background
+    "keep_awake": True,       # keep the screen on while downloading
+    "quality": "best",        # which quality is pre-selected: best / 720 / 480
+    "limit": "off",           # speed limit
+}
+SPEED_LIMITS = {"off": None, "2 MB/s": 2_000_000, "1 MB/s": 1_000_000, "500 KB/s": 500_000}
+SETTINGS = dict(SETTING_DEFAULTS)
+SETTINGS.update({k: v for k, v in load_json(SETTINGS_FILE, {}).items() if k in SETTING_DEFAULTS})
+
+
+def save_settings():
+    save_json(SETTINGS_FILE, SETTINGS)
+
+
+# ---- Download history (newest first) ----
+def load_history():
+    data = load_json(HISTORY_FILE, [])
+    return data if isinstance(data, list) else []
+
+
+def add_history(entry):
+    save_json(HISTORY_FILE, ([entry] + load_history())[:100])
+
+
+# ---- Newer yt-dlp downloaded by the user ("Update engine"): used before the built-in one ----
+if ENGINE_FILE.exists():
+    sys.path.insert(0, str(ENGINE_FILE))
+
+
+def use_builtin_engine():
+    """The downloaded engine did not work: forget it and go back to the one inside the app."""
+    try:
+        sys.path.remove(str(ENGINE_FILE))
+    except ValueError:
+        pass
+    for name in [n for n in sys.modules if n == "yt_dlp" or n.startswith("yt_dlp.")]:
+        del sys.modules[name]
+    try:
+        ENGINE_FILE.unlink()
+    except OSError:
+        pass
+
+
+def engine_version():
+    try:
+        from yt_dlp.version import __version__ as version
+        return version
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def update_engine(nightly=False):
+    """Download the newest yt-dlp (a single zip file) into the app. Takes effect after a restart."""
+    repo = "yt-dlp/yt-dlp-nightly-builds" if nightly else "yt-dlp/yt-dlp"
+    url = f"https://github.com/{repo}/releases/latest/download/yt-dlp"
+    ENGINE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temp = ENGINE_FILE.with_name("yt-dlp.new")
+    context = ssl.create_default_context(cafile=certifi.where())
+    request = urllib.request.Request(url, headers={"User-Agent": "VideoDownloader"})
+    with urllib.request.urlopen(request, timeout=60, context=context) as reply, open(temp, "wb") as out:
+        shutil.copyfileobj(reply, out)
+    if not zipfile.is_zipfile(temp) or "yt_dlp/__init__.py" not in zipfile.ZipFile(temp).namelist():
+        temp.unlink()
+        raise RuntimeError("The downloaded engine file is not valid")
+    os.replace(temp, ENGINE_FILE)
+
 from kivy.animation import Animation
 from kivy.app import App
+from kivy.base import ExceptionHandler, ExceptionManager
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
 from kivy.core.window import Window
@@ -35,9 +155,11 @@ from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.image import AsyncImage, Image
 from kivy.uix.label import Label
+from kivy.uix.modalview import ModalView
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
+from kivy.utils import escape_markup
 from kivy.utils import get_color_from_hex as hex_color
 from kivy.utils import platform
 
@@ -46,12 +168,24 @@ if platform == "android":
     # ("'str' object has no attribute 'write'"), so send them nowhere
     sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+
+
+class CrashLogger(ExceptionHandler):
+    """Write unexpected errors to the log and keep the app running instead of closing it."""
+
+    def handle_exception(self, inst):
+        log_error("screen", inst)
+        return ExceptionManager.PASS
+
+
+ExceptionManager.add_handler(CrashLogger())
+
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "4.6"
-# ---- Ads (AdMob rewarded ad unlocks the top qualities) ----
-USE_TEST_ADS = False           # True = Google's test ad (pays nothing). False = real ads
-AD_UNIT_REAL = "ca-app-pub-7380989441923126/4995344091"
-AD_UNIT_TEST = "ca-app-pub-3940256099942544/5224354917"   # official Google test unit
+__version__ = "5.2"
+# ---- Ads (a Unity rewarded ad unlocks the top qualities) ----
+UNITY_GAME_ID = "800545856"            # from the Unity dashboard
+UNITY_PLACEMENT = "BP_Rewarded_Android"
+UNITY_TEST = False
 PREMIUM_FROM = 1080            # this quality and above needs an ad
 LATEST_URL = "https://api.github.com/repos/mxman226-bot/local/releases/latest"
 
@@ -71,11 +205,21 @@ GOLD_LIGHT = hex_color("#F1D587")
 GOLD_DARK = hex_color("#D9B24A")
 CYAN_DARK = hex_color("#12B5B0")
 LINE = hex_color("#26263A")
+PANEL = hex_color("#10101A")
+CARD2 = hex_color("#242438")
 
 SITES = (("TikTok", "#25F4EE"), ("Instagram", "#E1306C"),
          ("YouTube", "#FF4444"), ("Facebook", "#4C8DF6"))
 
-LINK = re.compile(r"https?://[^\s/]*(?:tiktok\.com|instagram\.com|youtube\.com|youtu\.be|facebook\.com|fb\.watch|fb\.com)/\S+")
+SITE_DOMAINS = (r"tiktok\.com|instagram\.com|instagr\.am|youtube\.com|youtu\.be|facebook\.com|fb\.watch|fb\.com|fb\.me|"
+                r"twitter\.com|x\.com|reddit\.com|redd\.it|pinterest\.[a-z.]+|pin\.it|vimeo\.com|dailymotion\.com|dai\.ly|"
+                r"soundcloud\.com|snapchat\.com|twitch\.tv|threads\.net|bilibili\.com|tumblr\.com|imgur\.com|"
+                r"streamable\.com|rumble\.com|9gag\.com|ok\.ru|vk\.com|likee\.video|kwai\.com")
+LINK = re.compile(r"https?://(?:[\w-]+\.)*(?:" + SITE_DOMAINS + r")/\S+", re.I)
+NEED_LINK = "Paste a video link (TikTok, Instagram, YouTube, Facebook, X and more)"
+SUBTITLE_TYPES = {".vtt", ".srt", ".ass", ".ttml", ".srv1", ".srv2", ".srv3", ".json3"}
+UNLOCK_MINUTES = 30            # one ad unlocks HD for this long
+PLAYLIST_LIKE = re.compile(r"/playlist\?|/sets/|/@[^/]+/(?:videos/?)?$", re.I)
 
 
 IMAGE_TYPES = {"jpg", "jpeg", "png", "webp", "heic", "avif"}
@@ -90,7 +234,36 @@ def preload_engine():
         from yt_dlp.extractor import gen_extractor_classes
         gen_extractor_classes()
         yt_dlp.YoutubeDL({"quiet": True, "cachedir": False}).close()
-    except Exception:  # noqa: BLE001 - only an optimisation
+    except Exception as exc:  # noqa: BLE001
+        log_error("engine load", exc)
+        if ENGINE_FILE.exists():  # the downloaded engine is broken: go back to the built-in one
+            use_builtin_engine()
+            try:
+                import yt_dlp  # noqa: F401
+            except Exception as again:  # noqa: BLE001
+                log_error("built-in engine load", again)
+
+
+MIME_TYPES = {".mp4": "video/mp4", ".webm": "video/webm", ".mkv": "video/x-matroska", ".mov": "video/quicktime",
+              ".m4a": "audio/mp4", ".mp3": "audio/mpeg", ".opus": "audio/ogg", ".ogg": "audio/ogg",
+              ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+              ".heic": "image/heic", ".avif": "image/avif",
+              ".vtt": "text/vtt", ".srt": "application/x-subrip"}
+
+
+def mime_of(path, default="video/mp4"):
+    return MIME_TYPES.get(Path(path).suffix.lower(), default)
+
+
+def clean_partials(cache, days=3):
+    """Remove half-finished downloads that were never resumed."""
+    try:
+        folder = Path(cache) / "partial"
+        limit = time.time() - days * 86400
+        for item in folder.iterdir():
+            if item.stat().st_mtime < limit:
+                shutil.rmtree(item, ignore_errors=True)
+    except Exception:  # noqa: BLE001
         pass
 
 
@@ -439,6 +612,69 @@ class ProgressLine(Widget):
         self.fill.size = (self.width * self.value, self.height)
 
 
+class Sheet(ModalView):
+    """A panel that opens over the app (settings, history, batch)."""
+
+    def __init__(self, title, **kwargs):
+        super().__init__(size_hint=(0.94, 0.88), background="", background_color=(0, 0, 0, 0),
+                         overlay_color=(0, 0, 0, 0.7), **kwargs)
+        self.body = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(10))
+        rounded(self.body, PANEL, 20)
+        with self.body.canvas.after:
+            Color(*LINE)
+            self.edge = Line(width=dp(1.1))
+        self.body.bind(pos=self.outline, size=self.outline)
+        self.body.add_widget(text_label(title, 20, GOLD, BOLD, height=36))
+        self.add_widget(self.body)
+
+    def outline(self, *_):
+        self.edge.rounded_rectangle = (self.body.x, self.body.y, self.body.width, self.body.height, dp(20))
+
+    def add_scroll(self):
+        """A scrolling column inside the panel; returns the column."""
+        scroll = ScrollView(do_scroll_x=False)
+        column = GridLayout(cols=1, spacing=dp(8), size_hint_y=None, padding=[0, 0, dp(4), 0])
+        column.bind(minimum_height=column.setter("height"))
+        scroll.add_widget(column)
+        self.body.add_widget(scroll)
+        return column
+
+
+def action_button(text, handler, color=WHITE, bg=CARD2, height=46):
+    button = RoundButton(bg, text=text, color=color, font_size=sp(14), size_hint_y=None, height=dp(height))
+    button.bind(on_release=handler)
+    return button
+
+
+class OptionRow(BoxLayout):
+    """A setting: its name and a button that goes to the next value when tapped."""
+
+    def __init__(self, title, key, options, labels, **kwargs):
+        super().__init__(size_hint_y=None, height=dp(50), spacing=dp(10), **kwargs)
+        self.key, self.options, self.labels = key, options, labels
+        name = Label(text=title, font_name=REGULAR, font_size=sp(14), color=WHITE, halign="left", valign="middle")
+        name.bind(size=lambda w, size: setattr(w, "text_size", size))
+        self.add_widget(name)
+        self.button = RoundButton(CARD2, text="", color=GOLD, font_size=sp(13), size_hint_x=None, width=dp(104))
+        self.button.bind(on_release=self.next)
+        self.add_widget(self.button)
+        self.refresh()
+
+    def index(self):
+        try:
+            return self.options.index(SETTINGS[self.key])
+        except ValueError:
+            return 0
+
+    def refresh(self):
+        self.button.text = self.labels[self.index()]
+
+    def next(self, *_):
+        SETTINGS[self.key] = self.options[(self.index() + 1) % len(self.options)]
+        save_settings()
+        self.refresh()
+
+
 if platform == "android":
     from jnius import PythonJavaClass, java_method
 
@@ -457,7 +693,7 @@ if platform == "android":
 
 
 class AdManager:
-    """Loads a rewarded ad in advance and shows it on request.
+    """Loads a Unity rewarded ad in advance and shows it on request.
     If anything goes wrong (no internet, no fill, not Android) the user is never blocked."""
 
     def __init__(self, activity):
@@ -466,19 +702,20 @@ class AdManager:
         self.listener = None
         self.loaded = False
         self.pending = None
+        self.retry = 45              # seconds before asking again after a failure (grows)
         self.status = "starting"     # last thing that happened, shown on screen for debugging
         if platform != "android":
             self.status = "not android"
             return
         try:
             from jnius import autoclass
-            self.helper = autoclass("com.mohamedayman.ads.RewardedHelper")
+            self.helper = autoclass("com.mohamedayman.ads.UnityHelper")
             self.listener = AdListener(self.on_event)
-            self.helper.init(activity)
-            self.load()
+            self.helper.init(activity, UNITY_GAME_ID, UNITY_TEST, self.listener)
         except Exception as exc:  # noqa: BLE001 - ads are optional
             self.helper = None
             self.status = "init failed: " + (str(exc) or type(exc).__name__)[:140]
+            log_error("ads", exc)
 
     @property
     def enabled(self):
@@ -487,10 +724,9 @@ class AdManager:
     def load(self, *_):
         if not self.helper:
             return
-        unit = AD_UNIT_TEST if USE_TEST_ADS else AD_UNIT_REAL
         self.status = "loading"
         try:
-            self.helper.load(self.activity, unit, self.listener)
+            self.helper.load(self.activity, UNITY_PLACEMENT, self.listener)
         except Exception as exc:  # noqa: BLE001
             self.status = "load call failed: " + (str(exc) or type(exc).__name__)[:140]
 
@@ -503,7 +739,7 @@ class AdManager:
             return
         self.pending = callback
         try:
-            self.helper.show(self.activity, self.listener)
+            self.helper.show(self.activity, UNITY_PLACEMENT, self.listener)
         except Exception as exc:  # noqa: BLE001
             self.pending = None
             self.status = "show call failed: " + (str(exc) or type(exc).__name__)[:140]
@@ -515,13 +751,18 @@ class AdManager:
             callback(result)
 
     def on_event(self, name, info):
-        if name == "loaded":
+        if name == "inited":
+            self.load()
+        elif name == "loaded":
             self.loaded = True
+            self.retry = 45
             self.status = "ready"
         elif name == "load_failed":
             self.loaded = False
             self.status = "no ad: " + info[:140]
-            Clock.schedule_once(self.load, 45)   # try again a bit later
+            log("ad " + self.status)
+            Clock.schedule_once(self.load, self.retry)   # try again later, waiting longer each time
+            self.retry = min(self.retry * 2, 600)
         elif name == "dismissed":
             self.loaded = False
             self.load()
@@ -611,11 +852,30 @@ class Root(BoxLayout):
         self.update_btn.bind(on_release=self.open_update)
         self.add_widget(self.update_btn)
 
+        # state used by the download features
+        self.foreground = True
+        self.batch_note = ""
+        self.unlock_until = 0     # time until which HD is unlocked by an ad
+        self.last_result = None   # {"uri", "mime"} of the last saved file (for Open / Share)
+        self.last_dir = None
+        self.force_single = False
+        self.degraded = False
+        self.last_shared = None
+        self.last_pasted = None
+
+        bar = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(8))
+        for label, handler in (("History", self.open_history), ("Batch", self.open_batch),
+                               ("Settings", self.open_settings)):
+            button = RoundButton(CARD, text=label, color=GOLD, font_size=sp(12))
+            button.bind(on_release=handler)
+            bar.add_widget(button)
+        self.add_widget(bar)
+
         self.add_widget(Widget(size_hint_y=0.25))
         self.add_widget(text_label(f"[color=#FFFFFF]Video[/color] [color=#FE2C55]Downloader[/color]",
                                    30, WHITE, BOLD, height=50))
         self.children[0].markup = True
-        self.add_widget(text_label("Save videos in the quality you choose", 13, GREY, height=22))
+        self.add_widget(text_label("Save videos and photos in the quality you choose", 13, GREY, height=22))
 
         chips = BoxLayout(size_hint=(None, None), height=dp(26), spacing=dp(7))
         chips.bind(minimum_width=chips.setter("width"))
@@ -713,15 +973,30 @@ class Root(BoxLayout):
         self.status = text_label("", 13, GREY, height=70)
         self.add_widget(self.status)
 
+        # Open / Share the file that was just saved (hidden until there is one)
+        self.result_row = BoxLayout(size_hint_y=None, height=0, opacity=0, spacing=dp(10))
+        self.open_btn = RoundButton(CYAN, text="Open", color=BG, font_size=sp(14), disabled=True)
+        self.open_btn.bind(on_release=lambda *_: self.open_last())
+        self.share_btn = RoundButton(GOLD, text="Share", color=BG, font_size=sp(14), disabled=True)
+        self.share_btn.bind(on_release=lambda *_: self.share_last())
+        self.result_row.add_widget(self.open_btn)
+        self.result_row.add_widget(self.share_btn)
+        self.add_widget(self.result_row)
+
         self.add_widget(Widget())
         self.add_widget(SignatureBlock())
 
         self.android = None
         self.ads = None
-        self.unlocked = set()    # links whose top quality was already unlocked
         if platform == "android":
             self.setup_android()
             self.ads = AdManager(self.android["activity"])
+            try:  # a link shared to this app from another app (Share > Video Downloader)
+                from android import activity as android_activity
+                android_activity.bind(on_new_intent=self.on_new_intent)
+                Clock.schedule_once(lambda _dt: self.handle_intent(self.android["activity"].getIntent()), 1.2)
+            except Exception as exc:  # noqa: BLE001
+                log_error("share intent", exc)
         threading.Thread(target=self.check_update, daemon=True).start()
 
         # soft glow in the corners + fade-in on launch
@@ -788,11 +1063,23 @@ class Root(BoxLayout):
             "buffer": autoclass("java.nio.ByteBuffer"),
             "images": autoclass("android.provider.MediaStore$Images$Media"),
         }
+        try:  # notifications (classes are loaded here, on the main thread)
+            self.android["note_builder"] = autoclass("android.app.Notification$Builder")
+            self.android["note_channel"] = autoclass("android.app.NotificationChannel")
+            self.android["note_manager"] = autoclass("android.app.NotificationManager")
+        except Exception as exc:  # noqa: BLE001
+            log_error("notification classes", exc)
         if sdk >= 29:
             self.android["downloads"] = autoclass("android.provider.MediaStore$Downloads")
         else:
             from android.permissions import Permission, request_permissions
             request_permissions([Permission.WRITE_EXTERNAL_STORAGE])
+        if sdk >= 33:  # Android 13+ asks before showing notifications
+            try:
+                from android.permissions import request_permissions
+                request_permissions(["android.permission.POST_NOTIFICATIONS"])
+            except Exception as exc:  # noqa: BLE001
+                log_error("notification permission", exc)
 
     def show_hint(self, text):
         self.grid.clear_widgets()
@@ -827,14 +1114,25 @@ class Root(BoxLayout):
             button.bind(on_release=lambda _b, c=choice: self.set_quality(c))
             self.quality_btns.append((choice, button))
             self.grid.add_widget(button)
-        self.set_quality(choices[0])
+        self.set_quality(self.pick_default(choices))
         ad_note = ""
         if self.ads and any(c["height"] >= PREMIUM_FROM for c in choices):
             ad_note = "\nAd: " + self.ads.status
         self.show("Pick a quality, then tap Download" + ad_note, GREY)
 
+    def pick_default(self, choices):
+        """The quality that is pre-selected (set in Settings: best / 720p / 480p)."""
+        wanted = SETTINGS["quality"]
+        if wanted == "best" or not wanted.isdigit():
+            return choices[0]
+        for choice in choices:  # best first
+            if 0 < choice["height"] <= int(wanted):
+                return choice
+        return choices[-1]
+
     def needs_ad(self, choice):
-        return bool(choice and self.ads and self.ads.enabled and choice["height"] >= PREMIUM_FROM)
+        return bool(choice and self.ads and self.ads.enabled and choice["height"] >= PREMIUM_FROM
+                    and time.time() >= self.unlock_until)
 
     def set_quality(self, choice):
         self.quality = choice
@@ -858,7 +1156,7 @@ class Root(BoxLayout):
     def check_link(self, *_):
         match = LINK.search(self.url.text)
         if not match:
-            self.show("Paste a TikTok, Instagram, YouTube or Facebook link", PINK)
+            self.show(NEED_LINK, PINK)
             return
         url = match.group(0)
         if self.checking or url == self.info_url:
@@ -924,7 +1222,7 @@ class Root(BoxLayout):
     def start(self, audio):
         match = LINK.search(self.url.text)
         if not match:
-            self.show("Paste a TikTok, Instagram, YouTube or Facebook link", PINK)
+            self.show(NEED_LINK, PINK)
             return
         if self.checking:
             self.show("Wait, checking the video...", GREY)
@@ -934,7 +1232,7 @@ class Root(BoxLayout):
             return
         url = match.group(0)
         choice = None if audio or url != self.info_url else self.quality
-        if self.needs_ad(choice) and (url, choice["height"]) not in self.unlocked:
+        if self.needs_ad(choice):
             self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = True
             self.show("Watch a short ad to unlock this quality...", GOLD)
             self.ads.show(lambda result: self.after_ad(result, url, audio, choice))
@@ -947,7 +1245,7 @@ class Root(BoxLayout):
             self.show("Watch the whole ad to unlock " + choice["label"] + ", or pick a lower quality", PINK)
             return
         if result == "rewarded":
-            self.unlocked.add((url, choice["height"]))
+            self.unlock_until = time.time() + UNLOCK_MINUTES * 60   # HD stays unlocked for a while
         if result == "unavailable":  # no ad right now: don't block the user, but say why
             self.show("Ad unavailable (" + self.ads.status + "). Starting download...", GOLD)
             Clock.schedule_once(lambda _dt: self.launch(url, audio, choice), 3)
@@ -972,7 +1270,12 @@ class Root(BoxLayout):
         self.show("Cancelling...", GREY)
 
     def launch(self, url, audio, choice):
+        if self.wifi_blocked():
+            self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = False
+            return
         self.paused = self.cancelled = False
+        self.show_result(None)
+        self.keep_awake(True)
         self.set_controls(True)
         self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = True
         self.progress.set(0)
@@ -984,12 +1287,15 @@ class Root(BoxLayout):
     def start_images(self, *_):
         match = LINK.search(self.url.text)
         if not match:
-            self.show("Paste a TikTok, Instagram, YouTube or Facebook link", PINK)
+            self.show(NEED_LINK, PINK)
             return
         if self.checking:
             self.show("Wait, checking the link...", GREY)
             return
+        if self.wifi_blocked():
+            return
         self.paused = self.cancelled = False
+        self.show_result(None)
         self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = True
         self.progress.set(0)
         self.show("Looking for pictures...", GREY)
@@ -1033,12 +1339,399 @@ class Root(BoxLayout):
                         ext = "." + guess.group(1).lower().replace("jpeg", "jpg") if guess else ".jpg"
                     path = Path(tmp) / f"image_{stamp}_{number}{ext}"
                     path.write_bytes(data)
-                    self.save_image(path)
+                    self.remember(path, self.save_image(path), "image")
                     Clock.schedule_once(lambda _dt, n=number: self.progress.set(n / len(links)))
             word = "picture" if len(links) == 1 else "pictures"
-            self.finish(f"Done! {len(links)} {word} saved in your Gallery (Pictures/Video Downloader)", CYAN, 1)
+            self.finish(f"Done! {len(links)} {word} saved in your Gallery (Pictures/Video Downloader)", CYAN, 1,
+                        result=self.last_result)
         except Exception as exc:  # noqa: BLE001
+            log_error("images", exc)
             self.finish("Failed: " + self.clean_error(exc), PINK, 0)
+
+
+    # ------------------------------------------------------------------ links from outside
+    def try_auto_paste(self):
+        """Fill the link field from the clipboard when the app opens (if it holds a supported link)."""
+        if not SETTINGS["auto_paste"] or self.url.text.strip():
+            return
+        try:
+            text = (Clipboard.paste() or "").strip()
+        except Exception:  # noqa: BLE001
+            return
+        match = LINK.search(text)
+        if match and match.group(0) != self.last_pasted:
+            self.last_pasted = match.group(0)
+            self.url.text = match.group(0)
+
+    def on_new_intent(self, intent):
+        Clock.schedule_once(lambda _dt: self.handle_intent(intent))
+
+    def handle_intent(self, intent):
+        """A link shared from another app (Share > Video Downloader)."""
+        try:
+            if intent is None or intent.getAction() != "android.intent.action.SEND":
+                return
+            text = intent.getStringExtra("android.intent.extra.TEXT") or ""
+        except Exception as exc:  # noqa: BLE001
+            log_error("read shared link", exc)
+            return
+        match = LINK.search(str(text))
+        if match and match.group(0) != self.last_shared:
+            self.last_shared = match.group(0)
+            self.url.text = match.group(0)
+            self.show("Link received, checking it...", GREY)
+
+    # ------------------------------------------------------------------ phone helpers
+    def on_wifi(self):
+        """True when connected through Wi-Fi (or ethernet). Unknown counts as yes."""
+        if not self.android:
+            return True
+        try:
+            from jnius import autoclass
+            manager = self.android["activity"].getSystemService("connectivity")
+            caps = manager.getNetworkCapabilities(manager.getActiveNetwork())
+            kinds = autoclass("android.net.NetworkCapabilities")
+            return bool(caps and (caps.hasTransport(kinds.TRANSPORT_WIFI) or caps.hasTransport(kinds.TRANSPORT_ETHERNET)))
+        except Exception as exc:  # noqa: BLE001
+            log_error("wifi check", exc)
+            return True
+
+    def wifi_blocked(self):
+        if SETTINGS["wifi_only"] and not self.on_wifi():
+            self.show("Wi-Fi only is ON and you are not on Wi-Fi. Connect, or turn it off in Settings", PINK)
+            return True
+        return False
+
+    def notify(self, title, text):
+        """Notification for a download that finished while the app was in the background."""
+        info = self.android
+        if not info or not SETTINGS["notify"] or "note_builder" not in info:
+            return
+        try:
+            activity = info["activity"]
+            manager = activity.getSystemService("notification")
+            if info["sdk"] >= 26:
+                channel = info["note_channel"]("downloads", "Downloads", info["note_manager"].IMPORTANCE_DEFAULT)
+                manager.createNotificationChannel(channel)
+                builder = info["note_builder"](activity, "downloads")
+            else:
+                builder = info["note_builder"](activity)
+            builder.setSmallIcon(activity.getApplicationInfo().icon)
+            builder.setContentTitle(title)
+            builder.setContentText(text[:100])
+            builder.setAutoCancel(True)
+            manager.notify(1, builder.build())
+        except Exception as exc:  # noqa: BLE001
+            log_error("notification", exc)
+
+    def keep_awake(self, on):
+        """Keep the screen on while a download runs."""
+        if not self.android or not SETTINGS["keep_awake"]:
+            return
+        try:
+            from android.runnable import run_on_ui_thread
+            window_flag = 128  # FLAG_KEEP_SCREEN_ON
+            activity = self.android["activity"]
+
+            @run_on_ui_thread
+            def apply():
+                window = activity.getWindow()
+                if on:
+                    window.addFlags(window_flag)
+                else:
+                    window.clearFlags(window_flag)
+
+            apply()
+        except Exception as exc:  # noqa: BLE001
+            log_error("keep awake", exc)
+
+    # ------------------------------------------------------------------ open / share
+    def show_result(self, result):
+        ok = bool(result and result.get("uri"))
+        self.last_result = result if ok else None
+        self.result_row.height = dp(44) if ok else 0
+        self.result_row.opacity = 1 if ok else 0
+        self.open_btn.disabled = self.share_btn.disabled = not ok
+
+    def open_last(self):
+        if self.last_result:
+            self.open_uri(self.last_result["uri"], self.last_result["mime"])
+
+    def share_last(self):
+        if self.last_result:
+            self.share_uri(self.last_result["uri"], self.last_result["mime"])
+
+    def open_uri(self, uri, mime):
+        if not self.android or not uri:
+            return
+        try:
+            from jnius import autoclass
+            intent_class = autoclass("android.content.Intent")
+            intent = intent_class(intent_class.ACTION_VIEW)
+            intent.setDataAndType(autoclass("android.net.Uri").parse(uri), mime)
+            intent.addFlags(intent_class.FLAG_GRANT_READ_URI_PERMISSION | intent_class.FLAG_ACTIVITY_NEW_TASK)
+            self.android["activity"].startActivity(intent)
+        except Exception as exc:  # noqa: BLE001
+            log_error("open file", exc)
+            self.show("Could not open the file (it may have been moved or deleted)", PINK)
+
+    def share_uri(self, uri, mime):
+        if not self.android or not uri:
+            return
+        try:
+            from jnius import autoclass
+            intent_class = autoclass("android.content.Intent")
+            intent = intent_class(intent_class.ACTION_SEND)
+            intent.setType(mime)
+            intent.putExtra(intent_class.EXTRA_STREAM, autoclass("android.net.Uri").parse(uri))
+            intent.addFlags(intent_class.FLAG_GRANT_READ_URI_PERMISSION)
+            self.android["activity"].startActivity(intent_class.createChooser(intent, "Share"))
+        except Exception as exc:  # noqa: BLE001
+            log_error("share file", exc)
+            self.show("Could not share the file", PINK)
+
+    def share_text(self, text):
+        if not self.android:
+            return
+        try:
+            from jnius import autoclass
+            intent_class = autoclass("android.content.Intent")
+            intent = intent_class(intent_class.ACTION_SEND)
+            intent.setType("text/plain")
+            intent.putExtra(intent_class.EXTRA_TEXT, text)
+            self.android["activity"].startActivity(intent_class.createChooser(intent, "Share"))
+        except Exception as exc:  # noqa: BLE001
+            log_error("share text", exc)
+
+    def remember(self, path, uri, kind):
+        """Keep a saved file in the history and for the Open / Share buttons."""
+        mime = mime_of(path)
+        title = re.sub(r"\s*\[[^\]]+\]$", "", Path(path).stem) or Path(path).name
+        self.last_result = {"uri": uri, "mime": mime}
+        add_history({"title": title, "kind": kind, "uri": uri, "mime": mime,
+                     "when": time.strftime("%Y-%m-%d %H:%M")})
+
+    # ------------------------------------------------------------------ panels
+    def open_settings(self, *_):
+        sheet = Sheet("Settings")
+        column = sheet.add_scroll()
+        on_off = ([False, True], ["OFF", "ON"])
+        for title, key, (options, labels) in (
+                ("Download only on Wi-Fi", "wifi_only", on_off),
+                ("Fill the link from the clipboard", "auto_paste", on_off),
+                ("Also save subtitles", "subtitles", on_off),
+                ("Notify when finished", "notify", on_off),
+                ("Keep the screen on while downloading", "keep_awake", on_off),
+                ("Pre-selected quality", "quality", (["best", "720", "480"], ["Best", "720p", "480p"])),
+                ("Speed limit", "limit", (list(SPEED_LIMITS), list(SPEED_LIMITS)))):
+            column.add_widget(OptionRow(title, key, options, labels))
+        info = text_label(f"Version {__version__}   |   Engine {engine_version()}", 12, GREY, height=44)
+        column.add_widget(info)
+        for nightly, label in ((False, "Update the download engine"), (True, "Update engine (nightly build)")):
+            button = action_button(label, lambda b, n=nightly: self.run_engine_update(n, b, info))
+            button.original = label
+            column.add_widget(button)
+        column.add_widget(action_button("Delete temporary files", lambda *_: self.clear_temp(info)))
+        column.add_widget(action_button("Copy the error log", lambda *_: self.copy_log(info)))
+        column.add_widget(action_button(
+            "Share the app", lambda *_: self.share_text("https://github.com/mxman226-bot/local/releases/latest")))
+        sheet.body.add_widget(action_button("Close", lambda *_: sheet.dismiss(), PINK))
+        sheet.open()
+
+    def run_engine_update(self, nightly, button, info):
+        button.disabled = True
+        button.text = "Updating..."
+
+        def work():
+            try:
+                update_engine(nightly)
+                result = "Engine updated. Close the app completely and open it again to use it."
+            except Exception as exc:  # noqa: BLE001
+                log_error("engine update", exc)
+                result = "Update failed: " + self.clean_error(exc)
+
+            def done(_dt):
+                info.text = result
+                button.disabled = False
+                button.text = button.original
+
+            Clock.schedule_once(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def clear_temp(self, info):
+        shutil.rmtree(Path(App.get_running_app().user_data_dir) / "partial", ignore_errors=True)
+        info.text = "Temporary files deleted."
+
+    def copy_log(self, info):
+        try:
+            text = LOG_FILE.read_text(encoding="utf-8", errors="ignore")[-6000:] if LOG_FILE.exists() else "(log is empty)"
+            Clipboard.copy(text)
+            info.text = "Log copied. Paste it in a message to the developer."
+        except Exception as exc:  # noqa: BLE001
+            info.text = "Could not copy the log: " + str(exc)[:80]
+
+    def open_history(self, *_):
+        sheet = Sheet("History")
+        column = sheet.add_scroll()
+        items = load_history()
+        if not items:
+            column.add_widget(text_label("Nothing downloaded yet", 14, GREY, height=70))
+        for entry in items:
+            column.add_widget(self.history_row(entry))
+        if items:
+            def clear(*_):
+                save_json(HISTORY_FILE, [])
+                sheet.dismiss()
+            sheet.body.add_widget(action_button("Clear the list (files stay on the phone)", clear))
+        sheet.body.add_widget(action_button("Close", lambda *_: sheet.dismiss(), PINK))
+        sheet.open()
+
+    def history_row(self, entry):
+        row = BoxLayout(size_hint_y=None, height=dp(64), spacing=dp(6))
+        title = str(entry.get("title", ""))[:70]
+        label = Label(text=f"{escape_markup(title)}\n[color=8E8EA8][size=11sp]{escape_markup(str(entry.get('kind', '')))}"
+                           f"  |  {escape_markup(str(entry.get('when', '')))}[/size][/color]",
+                      markup=True, font_name=InfoCard.pick_font(title, REGULAR), font_size=sp(13), color=WHITE,
+                      halign="left", valign="middle")
+        label.bind(size=lambda w, size: setattr(w, "text_size", size))
+        row.add_widget(label)
+        uri, mime = entry.get("uri"), entry.get("mime", "video/mp4")
+        if uri:
+            for text, handler in (("Open", lambda *_: self.open_uri(uri, mime)),
+                                  ("Share", lambda *_: self.share_uri(uri, mime))):
+                button = RoundButton(CARD2, text=text, color=CYAN, font_size=sp(12), size_hint_x=None, width=dp(58))
+                button.bind(on_release=handler)
+                row.add_widget(button)
+
+        def remove(*_):
+            save_json(HISTORY_FILE, [e for e in load_history() if e != entry])
+            if row.parent:
+                row.parent.remove_widget(row)
+
+        gone = RoundButton(CARD2, text="X", color=PINK, font_size=sp(12), size_hint_x=None, width=dp(40))
+        gone.bind(on_release=remove)
+        row.add_widget(gone)
+        return row
+
+    def open_batch(self, *_):
+        sheet = Sheet("Batch and playlists")
+        sheet.body.add_widget(text_label(
+            "Paste several links, one per line. A playlist link is expanded (up to 50 videos). "
+            "Each video is saved in up to 720p.", 12, GREY, height=64))
+        field = TextInput(multiline=True, hint_text="https://...", font_name=REGULAR, font_size=sp(13),
+                          background_color=CARD2, foreground_color=WHITE, hint_text_color=GREY,
+                          cursor_color=CYAN, padding=[dp(12), dp(12)])
+        sheet.body.add_widget(field)
+
+        def paste(*_):
+            try:
+                field.text = (field.text + "\n" + (Clipboard.paste() or "")).strip()
+            except Exception:  # noqa: BLE001
+                pass
+
+        sheet.body.add_widget(action_button("Paste from the clipboard", paste, CYAN))
+        sheet.body.add_widget(action_button("Start", lambda *_: self.start_batch(field.text, sheet), BG, GOLD))
+        sheet.body.add_widget(action_button("Close", lambda *_: sheet.dismiss(), PINK))
+        sheet.open()
+
+    def start_batch(self, text, sheet):
+        links = list(dict.fromkeys(m.group(0) for m in LINK.finditer(text)))
+        if not links:
+            sheet.dismiss()
+            self.show(NEED_LINK, PINK)
+            return
+        if self.video_btn.disabled:
+            self.show("Wait for the current job to finish", GREY)
+            sheet.dismiss()
+            return
+        if self.wifi_blocked():
+            sheet.dismiss()
+            return
+        sheet.dismiss()
+        self.paused = self.cancelled = False
+        self.show_result(None)
+        self.set_controls(True)
+        self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = True
+        self.progress.set(0)
+        self.show("Starting the batch...", GREY)
+        self.keep_awake(True)
+        cache = App.get_running_app().user_data_dir
+        threading.Thread(target=self.work_batch, args=(links, cache), daemon=True).start()
+
+    def expand_playlist(self, link):
+        """A playlist link becomes the list of its videos (up to 50); anything else stays as it is."""
+        looks_like_list = bool(PLAYLIST_LIKE.search(link)) or ("list=" in link and "v=" not in link)
+        if not looks_like_list:
+            return [link]
+        import yt_dlp
+        options = {"quiet": True, "no_warnings": True, "skip_download": True, "cachedir": False,
+                   "extract_flat": "in_playlist", "noplaylist": False, "playlistend": 50}
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(link, download=False)
+        found = []
+        for entry in (info.get("entries") or []):
+            if not entry:
+                continue
+            address = entry.get("url") or entry.get("webpage_url") or ""
+            if address and not address.startswith("http") and entry.get("id"):
+                address = "https://www.youtube.com/watch?v=" + entry["id"]
+            if address.startswith("http"):
+                found.append(address)
+        return found or [link]
+
+    def batch_choice(self, link):
+        """The quality to use for one batch item: the best one up to 720p."""
+        import yt_dlp
+        options = {"noplaylist": True, "noprogress": True, "quiet": True, "no_warnings": True,
+                   "skip_download": True, "retries": 1, "socket_timeout": 15, "cachedir": False}
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(link, download=False)
+        wanted = SETTINGS["quality"]
+        limit = min(int(wanted), 720) if wanted.isdigit() else 720
+        for choice in build_choices(info):
+            if 0 < choice["height"] <= limit:
+                return choice
+        return None
+
+    def work_batch(self, links, cache):
+        done = failed = 0
+        try:
+            Clock.schedule_once(lambda _dt: self.show("Reading the list...", GREY))
+            queue = []
+            for link in links:
+                try:
+                    queue.extend(self.expand_playlist(link))
+                except Exception as exc:  # noqa: BLE001
+                    log_error("playlist " + link, exc)
+                    queue.append(link)
+            queue = list(dict.fromkeys(queue))
+            total = len(queue)
+            for number, link in enumerate(queue, 1):
+                if self.cancelled:
+                    raise DownloadStopped()
+                self.batch_note = f"[{number}/{total}]  "
+                Clock.schedule_once(lambda _dt, t=self.batch_note: (self.show(t + "Checking...", GREY),
+                                                                    self.progress.set(0)))
+                try:
+                    self.fetch_and_save(link, False, cache, self.batch_choice(link))
+                    done += 1
+                except DownloadStopped:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    failed += 1
+                    log_error("batch item " + link, exc)
+            text = f"Batch finished: {done} saved" + (f", {failed} failed" if failed else "")
+            self.finish(text, CYAN if done else PINK, 1 if done else 0, result=self.last_result)
+        except DownloadStopped:
+            self.finish(f"Batch cancelled ({done} saved)", GREY, 0, notify=False)
+        except Exception as exc:  # noqa: BLE001
+            log_error("batch", exc)
+            self.finish("Failed: " + self.clean_error(exc), PINK, 0)
+        finally:
+            if self.android:
+                import jnius
+                jnius.detach()
 
     def hook(self, data):
         if self.cancelled:
@@ -1052,7 +1745,12 @@ class Root(BoxLayout):
         total = data.get("total_bytes") or data.get("total_bytes_estimate")
         if total:
             part = data.get("downloaded_bytes", 0) / total
-            Clock.schedule_once(lambda _dt: self.show_progress(part))
+            extra = ""
+            if data.get("speed"):
+                extra += f"   {human_size(data['speed'])}/s"
+            if data.get("eta"):
+                extra += f"   {duration_text(data['eta'])} left"
+            Clock.schedule_once(lambda _dt: self.show_progress(part, extra))
 
     def selectors(self, url, audio, choice=None):
         """Format choices to try, in order."""
@@ -1082,6 +1780,11 @@ class Root(BoxLayout):
                 "retries": 3,
                 "progress_hooks": [self.hook],
             }
+            if SPEED_LIMITS.get(SETTINGS["limit"]):
+                options["ratelimit"] = SPEED_LIMITS[SETTINGS["limit"]]
+            if SETTINGS["subtitles"] and not audio:
+                options.update({"writesubtitles": True, "subtitleslangs": ["en", "ar"],
+                                "subtitlesformat": "vtt/srt/best"})
             try:
                 with yt_dlp.YoutubeDL(options) as ydl:
                     ydl.download([url])
@@ -1090,41 +1793,81 @@ class Root(BoxLayout):
                 if number == len(choices) or "Requested format" not in str(exc):
                     raise
 
-    def run_download(self, url, audio, cache, choice):
-        with tempfile.TemporaryDirectory(dir=cache) as tmp:
-            self.download(url, audio, tmp, choice)
-            if self.cancelled:
-                raise DownloadStopped()
-            Clock.schedule_once(lambda _dt: self.set_controls(False))
-            groups = {}  # files that belong to the same video
-            for f in sorted(Path(tmp).iterdir()):
-                if f.is_file():
-                    groups.setdefault(f.name.rsplit(".f", 1)[0], []).append(f)
-            if not groups:
-                raise RuntimeError("Nothing was downloaded")
-            for name, files in groups.items():
-                self.save_to_downloads(self.prepare(Path(tmp) / name, files, audio))
+    def work_dir(self, url, audio, cache, choice):
+        """A folder that survives a failed download, so tapping Download again resumes it."""
+        key = f"{url}|{'a' if audio else (choice or {}).get('height', 0)}|{int(self.force_single)}"
+        folder = Path(cache) / "partial" / hashlib.sha1(key.encode()).hexdigest()[:16]
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
 
-    def work(self, url, audio, cache, choice=None):
+    def run_download(self, url, audio, cache, choice):
+        folder = self.work_dir(url, audio, cache, choice)
+        self.last_dir = folder
+        self.download(url, audio, str(folder), choice)
+        if self.cancelled:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise DownloadStopped()
+        Clock.schedule_once(lambda _dt: self.set_controls(False))
+        groups, subs = {}, []  # files that belong to the same video / subtitle files
+        for f in sorted(folder.iterdir()):
+            if not f.is_file() or f.suffix in (".part", ".ytdl", ".temp"):
+                continue
+            if f.suffix.lower() in SUBTITLE_TYPES:
+                subs.append(f)
+            else:
+                groups.setdefault(f.name.rsplit(".f", 1)[0], []).append(f)
+        if not groups:
+            raise RuntimeError("Nothing was downloaded")
+        try:
+            for name, files in groups.items():
+                final = self.prepare(folder / name, files, audio)
+                uri = self.save_to_downloads(final)
+                self.remember(final, uri, "audio" if audio else "video")
+            for sub in subs:
+                try:
+                    self.save_to_downloads(sub)
+                except Exception as exc:  # noqa: BLE001
+                    log_error("subtitle", exc)
+        except Exception as exc:  # noqa: BLE001
+            if "muxer" in str(exc).lower():
+                shutil.rmtree(folder, ignore_errors=True)  # a different version will be fetched
+            raise
+        shutil.rmtree(folder, ignore_errors=True)
+
+    def fetch_and_save(self, url, audio, cache, choice):
+        """Download one item; if this phone cannot join picture + sound, fall back to a single file."""
         self.force_single = False
         try:
-            try:
-                self.run_download(url, audio, cache, choice)
-            except DownloadStopped:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                if audio or "muxer" not in str(exc).lower():
-                    raise
-                # this phone could not join picture + sound: get a single ready-made file instead
-                self.force_single = True
-                Clock.schedule_once(lambda _dt: self.show("Trying another version of this video...", GOLD))
-                Clock.schedule_once(lambda _dt: self.set_controls(True))
-                self.run_download(url, audio, cache, choice)
-            self.finish("Done! Saved in your Download folder", CYAN, 1)
+            self.run_download(url, audio, cache, choice)
         except DownloadStopped:
-            self.finish("Download cancelled", GREY, 0)
+            raise
         except Exception as exc:  # noqa: BLE001
-            self.finish("Failed: " + self.clean_error(exc), PINK, 0)
+            if audio or "muxer" not in str(exc).lower():
+                raise
+            self.force_single = True
+            self.degraded = True
+            Clock.schedule_once(lambda _dt: self.show("Trying another version of this video...", GOLD))
+            Clock.schedule_once(lambda _dt: self.set_controls(True))
+            self.run_download(url, audio, cache, choice)
+
+    def work(self, url, audio, cache, choice=None):
+        self.degraded = False
+        try:
+            self.fetch_and_save(url, audio, cache, choice)
+            text = ("Done! Saved a lower quality version (this phone can't join HD)"
+                    if self.degraded else "Done! Saved in your Download folder")
+            self.finish(text, GOLD if self.degraded else CYAN, 1, result=self.last_result)
+        except DownloadStopped:
+            self.finish("Download cancelled", GREY, 0, notify=False)
+        except Exception as exc:  # noqa: BLE001
+            log_error("download " + url, exc)
+            text = "Failed: " + self.clean_error(exc)
+            try:
+                if self.last_dir and any(Path(self.last_dir).glob("*.part")):
+                    text += " - tap Download to resume"
+            except Exception:  # noqa: BLE001
+                pass
+            self.finish(text, PINK, 0)
         finally:
             if self.android:
                 import jnius
@@ -1191,7 +1934,7 @@ class Root(BoxLayout):
         """Pictures go to Pictures/Video Downloader so they show up in the Gallery."""
         if not self.android:  # testing on a computer
             shutil.copy(src, Path.home() / "Pictures" / src.name)
-            return
+            return None
         if self.android["sdk"] < 29:
             folder = Path("/storage/emulated/0/Pictures/Video Downloader")
             folder.mkdir(parents=True, exist_ok=True)
@@ -1203,9 +1946,8 @@ class Root(BoxLayout):
                     self.android["activity"], [str(dest)], None, None)
             except Exception:  # noqa: BLE001
                 pass
-            return
-        mime = {".png": "image/png", ".webp": "image/webp", ".heic": "image/heic",
-                ".avif": "image/avif"}.get(src.suffix, "image/jpeg")
+            return None
+        mime = mime_of(src)
         columns = self.android["columns"]
         values = self.android["values"]()
         values.put(columns.DISPLAY_NAME, src.name)
@@ -1218,19 +1960,19 @@ class Root(BoxLayout):
         fd = resolver.openFileDescriptor(uri, "w").detachFd()
         with os.fdopen(fd, "wb") as out, open(src, "rb") as source:
             shutil.copyfileobj(source, out)
+        return uri.toString()
 
     def save_to_downloads(self, src):
         if not self.android:  # testing on a computer
             shutil.copy(src, Path.home() / "Downloads" / src.name)
-            return
+            return None
 
         if self.android["sdk"] < 29:  # Android 9 and older
             shutil.copy(src, Path("/storage/emulated/0/Download") / src.name)
-            return
+            return None
 
         # Android 10+: save through MediaStore
-        mime = {".m4a": "audio/mp4", ".webm": "video/webm", ".jpg": "image/jpeg", ".png": "image/png",
-                ".webp": "image/webp", ".heic": "image/heic", ".avif": "image/avif"}.get(src.suffix, "video/mp4")
+        mime = mime_of(src)
         columns = self.android["columns"]
         values = self.android["values"]()
         values.put(columns.DISPLAY_NAME, src.name)
@@ -1243,19 +1985,25 @@ class Root(BoxLayout):
         fd = resolver.openFileDescriptor(uri, "w").detachFd()
         with os.fdopen(fd, "wb") as out, open(src, "rb") as source:
             shutil.copyfileobj(source, out)
+        return uri.toString()
 
     def show(self, text, color):
         self.status.text = text
         self.status.color = color
 
-    def show_progress(self, part):
+    def show_progress(self, part, extra=""):
         if self.video_btn.disabled and not self.paused and not self.cancelled:
             self.progress.set(part)
-            self.show(f"Downloading... {int(part * 100)}%", WHITE)
+            self.show(f"{self.batch_note}Downloading... {int(part * 100)}%{extra}", WHITE)
 
-    def finish(self, text, color, value):
+    def finish(self, text, color, value, result=None, notify=True):
         def update(_dt):
             self.set_controls(False)
+            self.batch_note = ""
+            self.keep_awake(False)
+            self.show_result(result)
+            if notify and not self.foreground:
+                self.notify("Video Downloader", text)
             self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = False
             self.progress.set(value)
             self.show(text, color)
@@ -1311,6 +2059,7 @@ class TikTokApp(App):
         Window.clearcolor = BG
         Window.softinput_mode = "below_target"
         root = Root(size_hint_y=None)
+        self.main = root
         scroll = ScrollView(do_scroll_x=False)
 
         def fit(*_):  # fill the screen, scroll only when the phone is small
@@ -1324,6 +2073,18 @@ class TikTokApp(App):
         host.add_widget(scroll)
         host.add_widget(Intro())
         return host
+
+    def on_start(self):
+        Clock.schedule_once(lambda _dt: self.main.try_auto_paste(), 1.2)
+        threading.Thread(target=clean_partials, args=(self.user_data_dir,), daemon=True).start()
+
+    def on_pause(self):
+        self.main.foreground = False
+        return True
+
+    def on_resume(self):
+        self.main.foreground = True
+        Clock.schedule_once(lambda _dt: self.main.try_auto_paste(), 0.5)
 
 
 if __name__ == "__main__":
