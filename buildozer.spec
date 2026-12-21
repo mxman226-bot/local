@@ -7,7 +7,7 @@ source.include_exts = py,ttf,otf,png
 version.regex = __version__ = ['"](.*)['"]
 version.filename = %(source.dir)s/main.py
 icon.filename = %(source.dir)s/icon.png
-presplash.filename = %(source.dir)s/presplash.png
+presplash.filename = %(source.dir)s/icon.png
 android.presplash_color = #0B0B12
 requirements = python3,kivy,yt-dlp,certifi,openssl,pyjnius,android
 orientation = portrait
