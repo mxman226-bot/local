@@ -29,6 +29,24 @@ def current_user():
         return None
 
 
+def has_session():
+    """True when we can prove to our server who the user is."""
+    return bool((current_user() or {}).get("refresh"))
+
+
+def fresh_id_token():
+    """A new Firebase ID token (they expire after an hour). Call from a background thread."""
+    body = urllib.parse.urlencode({"grant_type": "refresh_token",
+                                   "refresh_token": current_user()["refresh"]}).encode()
+    context = ssl.create_default_context(cafile=certifi.where())
+    try:
+        with urllib.request.urlopen("https://securetoken.googleapis.com/v1/token?key=" + API_KEY,
+                                    body, timeout=20, context=context) as reply:
+            return json.load(reply)["id_token"]
+    except (OSError, KeyError, ValueError):
+        raise RuntimeError("تعذر التأكد من حسابك. اتأكد من النت أو سجل دخول تاني.")
+
+
 class LoginScreen(ModalView):
     def __init__(self, **kw):
         super().__init__(auto_dismiss=False, size_hint=(1, 1), background="",
@@ -100,7 +118,7 @@ class LoginScreen(ModalView):
             with urllib.request.urlopen(req, timeout=20, context=context) as r:
                 info = json.load(r)
             user = {"name": info.get("displayName", ""), "email": info.get("email", ""),
-                    "uid": info["localId"]}
+                    "uid": info["localId"], "refresh": info.get("refreshToken", "")}
         except Exception as e:
             message = "Firebase: %s" % e
             return Clock.schedule_once(lambda _dt: self.fail(message))

@@ -164,6 +164,7 @@ from kivy.utils import get_color_from_hex as hex_color
 from kivy.utils import platform
 from theme import Aurora, Intro, Mark, shine
 import premium
+import assistant
 
 if platform == "android":
     # Kivy replaces stdout/stderr in a way that crashes yt-dlp
@@ -183,7 +184,7 @@ class CrashLogger(ExceptionHandler):
 ExceptionManager.add_handler(CrashLogger())
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "6.5"
+__version__ = "6.6"
 # ---- Ads (a Unity rewarded ad unlocks the top qualities) ----
 UNITY_GAME_ID = "800545856"            # from the Unity dashboard
 UNITY_PLACEMENT = "BP_Rewarded_Android"
@@ -1022,9 +1023,13 @@ class Root(BoxLayout):
         sheet = Sheet("Menu")
         column = sheet.add_scroll()
         for label, handler in (("History", self.open_history), ("Batch download", self.open_batch),
-                               ("Settings", self.open_settings)):
+                               ("Settings", self.open_settings), ("AI Assistant (Premium)", self.open_assistant)):
             column.add_widget(action_button(label, lambda b, h=handler: (sheet.dismiss(), h(b))))
         sheet.open()
+
+    def open_assistant(self, *_):
+        state = f"version {__version__}, engine {engine_version()}, last message on screen: {self.status.text}"
+        assistant.open_chat(Sheet, action_button, state)
 
     def open_update(self, *_):
         if not self.android:

@@ -9,7 +9,7 @@ version.filename = %(source.dir)s/main.py
 icon.filename = %(source.dir)s/icon.png
 presplash.filename = %(source.dir)s/icon.png
 android.presplash_color = #0A1030
-requirements = python3,kivy,yt-dlp,certifi,openssl,pyjnius,android
+requirements = python3,kivy,yt-dlp,certifi,openssl,pyjnius,android,arabic-reshaper,python-bidi==0.4.2,six
 orientation = portrait
 fullscreen = 0
 android.permissions = INTERNET, ACCESS_NETWORK_STATE, POST_NOTIFICATIONS, (name=android.permission.WRITE_EXTERNAL_STORAGE;maxSdkVersion=28)
