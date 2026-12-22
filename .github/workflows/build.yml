@@ -53,9 +53,14 @@ jobs:
         run: |
           VERSION=$(grep -oP '^__version__ = "\K[^"]+' main.py)
           cp bin/*.apk VideoDownloader.apk
+          # sign with OUR key: Gradle was making a new one on every build
+          APKSIGNER=$(ls "$HOME"/.buildozer/android/platform/android-sdk/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android \
+            --ks-key-alias androiddebugkey --key-pass pass:android VideoDownloader.apk
+          "$APKSIGNER" verify --print-certs VideoDownloader.apk
           gh release create "v$VERSION" VideoDownloader.apk --title "Version $VERSION" --notes "Video Downloader $VERSION" \
             || gh release upload "v$VERSION" VideoDownloader.apk --clobber
       - uses: actions/upload-artifact@v4
         with:
           name: apk
-          path: bin/*.apk
+          path: VideoDownloader.apk
