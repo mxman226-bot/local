@@ -162,6 +162,8 @@ from kivy.uix.widget import Widget
 from kivy.utils import escape_markup
 from kivy.utils import get_color_from_hex as hex_color
 from kivy.utils import platform
+from theme import Aurora, Intro, Mark, shine
+import premium
 
 if platform == "android":
     # Kivy replaces stdout/stderr in a way that crashes yt-dlp
@@ -181,7 +183,7 @@ class CrashLogger(ExceptionHandler):
 ExceptionManager.add_handler(CrashLogger())
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "5.4"
+__version__ = "6.4"
 # ---- Ads (a Unity rewarded ad unlocks the top qualities) ----
 UNITY_GAME_ID = "800545856"            # from the Unity dashboard
 UNITY_PLACEMENT = "BP_Rewarded_Android"
@@ -193,18 +195,18 @@ BOLD = "Poppins-Bold.ttf"
 REGULAR = "Poppins-Regular.ttf"
 SIGNATURE = "signature.otf"
 
-BG = hex_color("#0B0B12")
-CARD = hex_color("#181824")
-PINK = hex_color("#FE2C55")
-CYAN = hex_color("#25F4EE")
-WHITE = hex_color("#FFFFFF")
-GREY = hex_color("#8E8EA8")
-GOLD = hex_color("#E8C468")
-PINK_DARK = hex_color("#C41E48")
-GOLD_LIGHT = hex_color("#F1D587")
-GOLD_DARK = hex_color("#D9B24A")
-CYAN_DARK = hex_color("#12B5B0")
-LINE = hex_color("#26263A")
+BG = hex_color("#0A1030")
+CARD = hex_color("#151D4A")
+PINK = hex_color("#3D5BFF")
+CYAN = hex_color("#1E2863")
+WHITE = hex_color("#F4F1FF")
+GREY = hex_color("#8B93C4")
+GOLD = hex_color("#FFB84C")
+PINK_DARK = hex_color("#2A3FCC")
+GOLD_LIGHT = hex_color("#FFC86E")
+GOLD_DARK = hex_color("#F5A62E")
+CYAN_DARK = hex_color("#182055")
+LINE = hex_color("#2A3470")
 PANEL = hex_color("#10101A")
 CARD2 = hex_color("#242438")
 
@@ -863,29 +865,19 @@ class Root(BoxLayout):
         self.last_shared = None
         self.last_pasted = None
 
-        bar = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(8))
-        for label, handler in (("History", self.open_history), ("Batch", self.open_batch),
-                               ("Settings", self.open_settings)):
-            button = RoundButton(CARD, text=label, color=GOLD, font_size=sp(12))
-            button.bind(on_release=handler)
-            bar.add_widget(button)
-        self.add_widget(bar)
-
-        self.add_widget(Widget(size_hint_y=0.25))
-        self.add_widget(text_label(f"[color=#FFFFFF]Video[/color] [color=#FE2C55]Downloader[/color]",
-                                   30, WHITE, BOLD, height=50))
-        self.children[0].markup = True
-        self.add_widget(text_label("Save videos and photos in the quality you choose", 13, GREY, height=22))
-
-        chips = BoxLayout(size_hint=(None, None), height=dp(26), spacing=dp(7))
-        chips.bind(minimum_width=chips.setter("width"))
-        chips.size_hint_x = None
-        for name, color in SITES:
-            chips.add_widget(Chip(name, color))
-        holder = AnchorLayout(anchor_x="center", size_hint_y=None, height=dp(30))
-        holder.add_widget(chips)
-        self.add_widget(holder)
-        self.add_widget(Widget(size_hint_y=None, height=dp(4)))
+        top = BoxLayout(size_hint_y=None, height=dp(40))
+        pro = RoundButton(GOLD, text="Premium", color=BG, font_size=sp(13), size_hint_x=None, width=dp(96))
+        pro.bind(on_release=lambda *_: premium.open_sheet(Sheet, action_button, lambda yes: None))
+        shine(pro)
+        top.add_widget(pro)
+        top.add_widget(Widget())
+        menu = RoundButton(CARD, text="Menu", color=WHITE, font_size=sp(13), size_hint_x=None, width=dp(76))
+        menu.bind(on_release=self.open_menu)
+        top.add_widget(menu)
+        self.add_widget(top)
+        self.add_widget(Mark(size_hint_y=None, height=dp(150)))
+        self.add_widget(text_label("Nazzel", 32, WHITE, BOLD, height=48))
+        self.add_widget(Widget(size_hint_y=0.2))
 
         row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(10))
         box = BoxLayout()
@@ -900,14 +892,14 @@ class Root(BoxLayout):
             write_tab=False,
             font_name=REGULAR, font_size=sp(14),
             background_color=(0, 0, 0, 0), foreground_color=WHITE,
-            hint_text_color=GREY, cursor_color=CYAN,
+            hint_text_color=GREY, cursor_color=GOLD,
             padding=[dp(14), dp(17), dp(10), dp(10)],
         )
         self.url.bind(on_text_validate=lambda *_: self.check_link())
         self.url.bind(focus=self.field_focus)
         box.add_widget(self.url)
         row.add_widget(box)
-        paste = RoundButton(CARD, text="Paste", color=CYAN, font_size=sp(14),
+        paste = RoundButton(CARD, text="Paste", color=GOLD, font_size=sp(14),
                             size_hint_x=None, width=dp(78))
         paste.bind(on_release=self.paste)
         row.add_widget(paste)
@@ -916,7 +908,6 @@ class Root(BoxLayout):
         self.card = InfoCard()
         self.add_widget(self.card)
 
-        self.add_widget(text_label("QUALITY", 11, GOLD, BOLD, height=18))
         self.quality = None      # the choice dict picked by the user
         self.choices = []
         self.info_url = None     # link the choices belong to
@@ -938,16 +929,17 @@ class Root(BoxLayout):
 
         self.video_btn = RoundButton(PINK, grad=(PINK, PINK_DARK), text="Download Video",
                                      color=WHITE, size_hint_y=None, height=dp(56))
+        shine(self.video_btn)
         self.video_btn.bind(on_release=lambda *_: self.start(audio=False))
         self.add_widget(self.video_btn)
 
         # audio and image side by side under the big video button
         second_row = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(10))
         self.audio_btn = RoundButton(CYAN, grad=(CYAN, CYAN_DARK), text="Audio Only",
-                                     color=BG, font_size=sp(15))
+                                     color=WHITE, font_size=sp(15))
         self.audio_btn.bind(on_release=lambda *_: self.start(audio=True))
-        self.image_btn = RoundButton(GOLD, grad=(GOLD_LIGHT, GOLD_DARK), text="Image",
-                                     color=BG, font_size=sp(15))
+        self.image_btn = RoundButton(CYAN, grad=(CYAN, CYAN_DARK), text="Image",
+                                     color=WHITE, font_size=sp(15))
         self.image_btn.bind(on_release=self.start_images)
         second_row.add_widget(self.audio_btn)
         second_row.add_widget(self.image_btn)
@@ -966,6 +958,8 @@ class Root(BoxLayout):
         self.controls.add_widget(self.pause_btn)
         self.controls.add_widget(self.cancel_btn)
         self.add_widget(self.controls)
+        self.controls.height, self.controls.opacity = 0, 0
+        self.pause_btn.disabled = self.cancel_btn.disabled = True
         self.set_controls(False)
 
         self.progress = ProgressLine()
@@ -999,21 +993,8 @@ class Root(BoxLayout):
                 log_error("share intent", exc)
         threading.Thread(target=self.check_update, daemon=True).start()
 
-        # soft glow in the corners + fade-in on launch
-        with self.canvas.before:
-            Color(PINK[0], PINK[1], PINK[2], 0.09)
-            self.glow1 = Ellipse()
-            Color(CYAN[0], CYAN[1], CYAN[2], 0.07)
-            self.glow2 = Ellipse()
-        self.bind(pos=self.place_glow, size=self.place_glow)
         self.opacity = 0
         Animation(opacity=1, d=0.5).start(self)
-
-    def place_glow(self, *_):
-        big = max(self.width, dp(300)) * 0.9
-        self.glow1.size = self.glow2.size = (big, big)
-        self.glow1.pos = (self.right - big * 0.7, self.top - big * 0.6)
-        self.glow2.pos = (self.x - big * 0.3, self.y - big * 0.3)
 
     def field_outline(self, *_):
         box = self.field_box
@@ -1036,6 +1017,14 @@ class Root(BoxLayout):
         self.update_btn.height = dp(46)
         self.update_btn.opacity = 1
         self.update_btn.disabled = False
+
+    def open_menu(self, *_):
+        sheet = Sheet("Menu")
+        column = sheet.add_scroll()
+        for label, handler in (("History", self.open_history), ("Batch download", self.open_batch),
+                               ("Settings", self.open_settings)):
+            column.add_widget(action_button(label, lambda b, h=handler: (sheet.dismiss(), h(b))))
+        sheet.open()
 
     def open_update(self, *_):
         if not self.android:
@@ -1132,7 +1121,7 @@ class Root(BoxLayout):
 
     def needs_ad(self, choice):
         return bool(choice and self.ads and self.ads.enabled and choice["height"] >= PREMIUM_FROM
-                    and time.time() >= self.unlock_until)
+                    and time.time() >= self.unlock_until and not premium.is_premium())
 
     def set_quality(self, choice):
         self.quality = choice
@@ -1253,8 +1242,7 @@ class Root(BoxLayout):
         self.launch(url, audio, choice)
 
     def set_controls(self, visible):
-        self.controls.height = dp(48)          # always shown; dimmed while nothing is downloading
-        self.controls.opacity = 1 if visible else 0.45
+        Animation(height=dp(48) if visible else 0, opacity=1 if visible else 0, d=0.3).start(self.controls)
         self.pause_btn.disabled = self.cancel_btn.disabled = not visible
         self.pause_btn.text = "Pause"
 
@@ -1621,7 +1609,7 @@ class Root(BoxLayout):
             "Each video is saved in up to 720p.", 12, GREY, height=64))
         field = TextInput(multiline=True, hint_text="https://...", font_name=REGULAR, font_size=sp(13),
                           background_color=CARD2, foreground_color=WHITE, hint_text_color=GREY,
-                          cursor_color=CYAN, padding=[dp(12), dp(12)])
+                          cursor_color=GOLD, padding=[dp(12), dp(12)])
         sheet.body.add_widget(field)
 
         def paste(*_):
@@ -2011,49 +1999,8 @@ class Root(BoxLayout):
         Clock.schedule_once(update)
 
 
-class Intro(FloatLayout):
-    """Opening screen: the gold emblem and the name fade in, then the app appears. Tap to skip."""
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        with self.canvas.before:
-            Color(*BG)
-            self.bg = Rectangle()
-        self.bind(pos=self.redraw, size=self.redraw)
-        self.done = False
-        start = dp(140)
-        self.logo = Image(source="emblem.png" if os.path.exists("emblem.png") else "icon.png", size_hint=(None, None), size=(start, start),
-                          pos_hint={"center_x": .5, "center_y": .58}, opacity=0)
-        self.name = Label(text="Mohamed Ayman", font_name=SIGNATURE, font_size=sp(52), color=GOLD,
-                          size_hint=(1, None), height=dp(80), pos_hint={"center_x": .5, "center_y": .38}, opacity=0)
-        self.tag = Label(text="V I D E O   D O W N L O A D E R", font_name=BOLD, font_size=sp(11), color=GREY,
-                         size_hint=(1, None), height=dp(24), pos_hint={"center_x": .5, "center_y": .30}, opacity=0)
-        for widget in (self.logo, self.name, self.tag):
-            self.add_widget(widget)
-        big = dp(200)
-        Animation(opacity=1, width=big, height=big, d=0.9, t="out_cubic").start(self.logo)
-        Clock.schedule_once(lambda _dt: Animation(opacity=1, d=0.6).start(self.name), 0.45)
-        Clock.schedule_once(lambda _dt: Animation(opacity=1, d=0.6).start(self.tag), 0.8)
-        Clock.schedule_once(self.finish, 2.4)
-
-    def redraw(self, *_):
-        self.bg.pos, self.bg.size = self.pos, self.size
-
-    def on_touch_down(self, touch):
-        self.finish()
-        return True
-
-    def finish(self, *_):
-        if self.done:
-            return
-        self.done = True
-        fade = Animation(opacity=0, d=0.5)
-        fade.bind(on_complete=lambda *_a: self.parent and self.parent.remove_widget(self))
-        fade.start(self)
-
-
 class TikTokApp(App):
-    title = "Video Downloader"
+    title = "Nazzel"
 
     def build(self):
         Window.clearcolor = BG
@@ -2070,11 +2017,15 @@ class TikTokApp(App):
         scroll.add_widget(root)
         fit()
         host = FloatLayout()
+        host.add_widget(Aurora())
         host.add_widget(scroll)
-        host.add_widget(Intro())
+        host.add_widget(Intro(BOLD))
         return host
 
     def on_start(self):
+        premium.refresh()
+        from auth import require_login
+        Clock.schedule_once(lambda _dt: require_login(), 2.8)
         Clock.schedule_once(lambda _dt: self.main.try_auto_paste(), 1.2)
         threading.Thread(target=clean_partials, args=(self.user_data_dir,), daemon=True).start()
 
