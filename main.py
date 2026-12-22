@@ -183,7 +183,7 @@ class CrashLogger(ExceptionHandler):
 ExceptionManager.add_handler(CrashLogger())
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "6.4"
+__version__ = "6.5"
 # ---- Ads (a Unity rewarded ad unlocks the top qualities) ----
 UNITY_GAME_ID = "800545856"            # from the Unity dashboard
 UNITY_PLACEMENT = "BP_Rewarded_Android"
