@@ -1,6 +1,7 @@
 name: Build APK
 on:
   push:
+    paths-ignore: ['premium.txt', '**.gif', '**.webp']
   workflow_dispatch:
 
 permissions:
