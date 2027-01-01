@@ -77,6 +77,7 @@ SETTING_DEFAULTS = {
     "keep_awake": True,       # keep the screen on while downloading
     "quality": "best",        # which quality is pre-selected: best / 720 / 480
     "limit": "off",           # speed limit
+    "auto_download": False,   # download shared links right away
 }
 SPEED_LIMITS = {"off": None, "2 MB/s": 2_000_000, "1 MB/s": 1_000_000, "500 KB/s": 500_000}
 SETTINGS = dict(SETTING_DEFAULTS)
@@ -162,6 +163,7 @@ from kivy.uix.widget import Widget
 from kivy.utils import escape_markup
 from kivy.utils import get_color_from_hex as hex_color
 from kivy.utils import platform
+from auth import current_user
 from theme import Aurora, Intro, Mark, shine
 import premium
 import assistant
@@ -184,7 +186,7 @@ class CrashLogger(ExceptionHandler):
 ExceptionManager.add_handler(CrashLogger())
 
 # Raise this number with every update (buildozer.spec reads it from here)
-__version__ = "6.6"
+__version__ = "7.0"
 # ---- Ads (a Unity rewarded ad unlocks the top qualities) ----
 UNITY_GAME_ID = "800545856"            # from the Unity dashboard
 UNITY_PLACEMENT = "BP_Rewarded_Android"
@@ -865,10 +867,13 @@ class Root(BoxLayout):
         self.degraded = False
         self.last_shared = None
         self.last_pasted = None
+        self.busy = False        # a download job is running
+        self.queue = []          # links added while busy
+        self.job_url = self.current_url = self.auto_start = None
 
         top = BoxLayout(size_hint_y=None, height=dp(40))
         pro = RoundButton(GOLD, text="Premium", color=BG, font_size=sp(13), size_hint_x=None, width=dp(96))
-        pro.bind(on_release=lambda *_: premium.open_sheet(Sheet, action_button, lambda yes: None))
+        pro.bind(on_release=lambda *_: premium.open_sheet(Sheet, action_button, self.premium_changed))
         shine(pro)
         top.add_widget(pro)
         top.add_widget(Widget())
@@ -1023,7 +1028,7 @@ class Root(BoxLayout):
         sheet = Sheet("Menu")
         column = sheet.add_scroll()
         for label, handler in (("History", self.open_history), ("Batch download", self.open_batch),
-                               ("Settings", self.open_settings), ("AI Assistant (Premium)", self.open_assistant)):
+                               ("Settings", self.open_settings), ("Copy caption", self.copy_caption), ("AI Assistant (Premium)", self.open_assistant)):
             column.add_widget(action_button(label, lambda b, h=handler: (sheet.dismiss(), h(b))))
         sheet.open()
 
@@ -1113,6 +1118,9 @@ class Root(BoxLayout):
         if self.ads and any(c["height"] >= PREMIUM_FROM for c in choices):
             ad_note = "\nAd: " + self.ads.status
         self.show("Pick a quality, then tap Download" + ad_note, GREY)
+        if self.auto_start == url:
+            self.auto_start = None
+            Clock.schedule_once(lambda _dt: self.start(audio=False), 0.3)
 
     def pick_default(self, choices):
         """The quality that is pre-selected (set in Settings: best / 720p / 480p)."""
@@ -1153,6 +1161,9 @@ class Root(BoxLayout):
             self.show(NEED_LINK, PINK)
             return
         url = match.group(0)
+        if self.busy:
+            self.enqueue(url)
+            return
         if self.checking or url == self.info_url:
             return
         self.checked_url = url
@@ -1213,6 +1224,42 @@ class Root(BoxLayout):
             return "This video is private or needs login (public videos only)"
         return message[:160]
 
+    def enqueue(self, url):
+        if url != self.job_url and url not in self.queue:
+            self.queue.append(url)
+            self.show(f"Added to the queue ({len(self.queue)} waiting)", GOLD)
+
+    def drain_queue(self, cache):
+        """Runs in the worker thread, so the queue continues in the background."""
+        saved = failed = 0
+        while self.queue:
+            link = self.queue.pop(0)
+            self.batch_note = f"[queue, {len(self.queue)} left]  "
+            Clock.schedule_once(lambda _dt: self.set_controls(True))
+            try:
+                self.fetch_and_save(link, False, cache, self.batch_choice(link))
+                saved += 1
+            except DownloadStopped:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                log_error("queue " + link, exc)
+        note = f" + {saved} from the queue" if saved else ""
+        return note + (f" ({failed} failed)" if failed else "")
+
+    def premium_changed(self, _yes):
+        if not self.busy and self.info_url in self.check_cache:
+            meta, choices, _info = self.check_cache[self.info_url]
+            self.show_choices(self.info_url, meta, choices)
+
+    def copy_caption(self, *_):
+        cached = getattr(self, "info_cache", None)
+        if not cached:
+            self.show("Paste a link first", GREY)
+            return
+        Clipboard.copy(cached[1].get("description") or cached[1].get("title") or "")
+        self.show("Caption and hashtags copied", WHITE)
+
     def start(self, audio):
         match = LINK.search(self.url.text)
         if not match:
@@ -1229,12 +1276,14 @@ class Root(BoxLayout):
         if self.needs_ad(choice):
             self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = True
             self.show("Watch a short ad to unlock this quality...", GOLD)
+            self.busy, self.job_url = True, url
             self.ads.show(lambda result: self.after_ad(result, url, audio, choice))
             return
         self.launch(url, audio, choice)
 
     def after_ad(self, result, url, audio, choice):
         if result == "skipped":  # closed before the end: no reward
+            self.busy = False
             self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = False
             self.show("Watch the whole ad to unlock " + choice["label"] + ", or pick a lower quality", PINK)
             return
@@ -1265,7 +1314,9 @@ class Root(BoxLayout):
     def launch(self, url, audio, choice):
         if self.wifi_blocked():
             self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = False
+            self.busy = False
             return
+        self.busy, self.job_url = True, url
         self.paused = self.cancelled = False
         self.show_result(None)
         self.keep_awake(True)
@@ -1292,6 +1343,9 @@ class Root(BoxLayout):
         self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = True
         self.progress.set(0)
         self.show("Looking for pictures...", GREY)
+        self.busy, self.job_url = True, match.group(0)
+        self.set_controls(True)
+        self.keep_awake(True)
         cache = App.get_running_app().user_data_dir
         threading.Thread(target=self.work_images, args=(match.group(0), cache), daemon=True).start()
 
@@ -1312,6 +1366,7 @@ class Root(BoxLayout):
         return found or scrape_images(url)
 
     def work_images(self, url, cache):
+        self.current_url = url
         try:
             links = self.find_images(url)
             if not links:
@@ -1320,6 +1375,7 @@ class Root(BoxLayout):
             context = ssl.create_default_context(cafile=certifi.where())
             with tempfile.TemporaryDirectory(dir=cache) as tmp:
                 for number, link in enumerate(links, 1):
+                    self.hook({})  # honours Pause / Cancel
                     Clock.schedule_once(lambda _dt, n=number: self.show(f"Saving picture {n} of {len(links)}...", WHITE))
                     request = urllib.request.Request(link, headers={"User-Agent": PHONE_AGENT})
                     with urllib.request.urlopen(request, timeout=30, context=context) as reply:
@@ -1335,12 +1391,18 @@ class Root(BoxLayout):
                     self.remember(path, self.save_image(path), "image")
                     Clock.schedule_once(lambda _dt, n=number: self.progress.set(n / len(links)))
             word = "picture" if len(links) == 1 else "pictures"
-            self.finish(f"Done! {len(links)} {word} saved in your Gallery (Pictures/Video Downloader)", CYAN, 1,
+            self.finish(f"Done! {len(links)} {word} saved in your Gallery (Pictures/Video Downloader)" + self.drain_queue(cache), CYAN, 1,
                         result=self.last_result)
+        except DownloadStopped:
+            self.queue.clear()
+            self.finish("Download cancelled", GREY, 0, notify=False)
         except Exception as exc:  # noqa: BLE001
             log_error("images", exc)
             self.finish("Failed: " + self.clean_error(exc), PINK, 0)
-
+        finally:
+            if self.android:
+                import jnius
+                jnius.detach()
 
     # ------------------------------------------------------------------ links from outside
     def try_auto_paste(self):
@@ -1371,8 +1433,14 @@ class Root(BoxLayout):
         match = LINK.search(str(text))
         if match and match.group(0) != self.last_shared:
             self.last_shared = match.group(0)
-            self.url.text = match.group(0)
-            self.show("Link received, checking it...", GREY)
+            link = match.group(0)
+            ready = platform != "android" or current_user()
+            self.auto_start = link if SETTINGS["auto_download"] and ready and not self.busy else None
+            self.url.text = link
+            if self.busy:
+                self.enqueue(link)
+            else:
+                self.show("Link received, checking it...", GREY)
 
     # ------------------------------------------------------------------ phone helpers
     def on_wifi(self):
@@ -1501,7 +1569,7 @@ class Root(BoxLayout):
         mime = mime_of(path)
         title = re.sub(r"\s*\[[^\]]+\]$", "", Path(path).stem) or Path(path).name
         self.last_result = {"uri": uri, "mime": mime}
-        add_history({"title": title, "kind": kind, "uri": uri, "mime": mime,
+        add_history({"url": self.current_url, "title": title, "kind": kind, "uri": uri, "mime": mime,
                      "when": time.strftime("%Y-%m-%d %H:%M")})
 
     # ------------------------------------------------------------------ panels
@@ -1516,7 +1584,8 @@ class Root(BoxLayout):
                 ("Notify when finished", "notify", on_off),
                 ("Keep the screen on while downloading", "keep_awake", on_off),
                 ("Pre-selected quality", "quality", (["best", "720", "480"], ["Best", "720p", "480p"])),
-                ("Speed limit", "limit", (list(SPEED_LIMITS), list(SPEED_LIMITS)))):
+                ("Speed limit", "limit", (list(SPEED_LIMITS), list(SPEED_LIMITS))),
+                ("Download shared links instantly", "auto_download", on_off)):
             column.add_widget(OptionRow(title, key, options, labels))
         info = text_label(f"Version {__version__}   |   Engine {engine_version()}", 12, GREY, height=44)
         column.add_widget(info)
@@ -1566,52 +1635,71 @@ class Root(BoxLayout):
 
     def open_history(self, *_):
         sheet = Sheet("History")
+        search = TextInput(multiline=False, hint_text="Search", font_name="DejaVuSans.ttf", font_size=sp(13),
+                           size_hint_y=None, height=dp(44), background_normal="", background_active="",
+                           background_color=CARD2, foreground_color=WHITE, hint_text_color=GREY,
+                           cursor_color=GOLD, padding=[dp(12), dp(12)])
+        sheet.body.add_widget(search)
         column = sheet.add_scroll()
-        items = load_history()
-        if not items:
-            column.add_widget(text_label("Nothing downloaded yet", 14, GREY, height=70))
-        for entry in items:
-            column.add_widget(self.history_row(entry))
-        if items:
-            def clear(*_):
-                save_json(HISTORY_FILE, [])
-                sheet.dismiss()
-            sheet.body.add_widget(action_button("Clear the list (files stay on the phone)", clear))
+
+        def fill(*_):
+            column.clear_widgets()
+            word = search.text.strip().lower()
+            items = [e for e in load_history()
+                     if word in f"{e.get('title', '')} {e.get('kind', '')} {e.get('when', '')}".lower()]
+            if not items:
+                column.add_widget(text_label("Nothing here yet", 14, GREY, height=70))
+            for entry in items:
+                column.add_widget(self.history_row(entry, sheet, fill))
+
+        def clear(*_):
+            save_json(HISTORY_FILE, [])
+            fill()
+
+        search.bind(text=fill)
+        fill()
+        sheet.body.add_widget(action_button("Clear the list (files stay on the phone)", clear))
         sheet.body.add_widget(action_button("Close", lambda *_: sheet.dismiss(), PINK))
         sheet.open()
 
-    def history_row(self, entry):
-        row = BoxLayout(size_hint_y=None, height=dp(64), spacing=dp(6))
+    def history_row(self, entry, sheet, refill):
+        row = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(100), spacing=dp(4))
         title = str(entry.get("title", ""))[:70]
-        label = Label(text=f"{escape_markup(title)}\n[color=8E8EA8][size=11sp]{escape_markup(str(entry.get('kind', '')))}"
-                           f"  |  {escape_markup(str(entry.get('when', '')))}[/size][/color]",
+        label = Label(text=f"{escape_markup(title)}\n[color=8E8EA8][size={int(sp(11))}]{entry.get('kind', '')}"
+                           f"  |  {entry.get('when', '')}[/size][/color]",
                       markup=True, font_name=InfoCard.pick_font(title, REGULAR), font_size=sp(13), color=WHITE,
-                      halign="left", valign="middle")
+                      halign="left", valign="middle", shorten=False, max_lines=2)
         label.bind(size=lambda w, size: setattr(w, "text_size", size))
         row.add_widget(label)
-        uri, mime = entry.get("uri"), entry.get("mime", "video/mp4")
-        if uri:
-            for text, handler in (("Open", lambda *_: self.open_uri(uri, mime)),
-                                  ("Share", lambda *_: self.share_uri(uri, mime))):
-                button = RoundButton(CARD2, text=text, color=CYAN, font_size=sp(12), size_hint_x=None, width=dp(58))
-                button.bind(on_release=handler)
-                row.add_widget(button)
+        buttons = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(6))
+        uri, mime, link = entry.get("uri"), entry.get("mime", "video/mp4"), entry.get("url")
 
-        def remove(*_):
+        def again():
+            sheet.dismiss()
+            self.url.text = ""
+            self.url.text = link
+
+        def remove():
             save_json(HISTORY_FILE, [e for e in load_history() if e != entry])
-            if row.parent:
-                row.parent.remove_widget(row)
+            refill()
 
-        gone = RoundButton(CARD2, text="X", color=PINK, font_size=sp(12), size_hint_x=None, width=dp(40))
-        gone.bind(on_release=remove)
-        row.add_widget(gone)
+        actions = []
+        if uri:
+            actions += [("Open", lambda: self.open_uri(uri, mime)), ("Share", lambda: self.share_uri(uri, mime))]
+        if link:
+            actions += [("Again", again), ("Link", lambda: Clipboard.copy(link))]
+        for text, handler in actions + [("X", remove)]:
+            button = RoundButton(CARD2, text=text, color=PINK if text == "X" else GOLD, font_size=sp(12))
+            button.bind(on_release=lambda _b, h=handler: h())
+            buttons.add_widget(button)
+        row.add_widget(buttons)
         return row
 
     def open_batch(self, *_):
         sheet = Sheet("Batch and playlists")
         sheet.body.add_widget(text_label(
             "Paste several links, one per line. A playlist link is expanded (up to 50 videos). "
-            "Each video is saved in up to 720p.", 12, GREY, height=64))
+            "Saved up to 720p (480p on Free unless HD is unlocked).", 12, GREY, height=64))
         field = TextInput(multiline=True, hint_text="https://...", font_name=REGULAR, font_size=sp(13),
                           background_color=CARD2, foreground_color=WHITE, hint_text_color=GREY,
                           cursor_color=GOLD, padding=[dp(12), dp(12)])
@@ -1648,6 +1736,7 @@ class Root(BoxLayout):
         self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = True
         self.progress.set(0)
         self.show("Starting the batch...", GREY)
+        self.busy, self.job_url = True, None
         self.keep_awake(True)
         cache = App.get_running_app().user_data_dir
         threading.Thread(target=self.work_batch, args=(links, cache), daemon=True).start()
@@ -1681,11 +1770,14 @@ class Root(BoxLayout):
         with yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(link, download=False)
         wanted = SETTINGS["quality"]
-        limit = min(int(wanted), 720) if wanted.isdigit() else 720
-        for choice in build_choices(info):
+        free = self.ads and self.ads.enabled and time.time() >= self.unlock_until and not premium.is_premium()
+        cap = PREMIUM_FROM - 1 if free else 720
+        limit = min(int(wanted), cap) if wanted.isdigit() else cap
+        choices = build_choices(info)
+        for choice in choices:
             if 0 < choice["height"] <= limit:
                 return choice
-        return None
+        return choices[-1] if choices else None
 
     def work_batch(self, links, cache):
         done = failed = 0
@@ -1715,8 +1807,10 @@ class Root(BoxLayout):
                     failed += 1
                     log_error("batch item " + link, exc)
             text = f"Batch finished: {done} saved" + (f", {failed} failed" if failed else "")
+            text += self.drain_queue(cache)
             self.finish(text, CYAN if done else PINK, 1 if done else 0, result=self.last_result)
         except DownloadStopped:
+            self.queue.clear()
             self.finish(f"Batch cancelled ({done} saved)", GREY, 0, notify=False)
         except Exception as exc:  # noqa: BLE001
             log_error("batch", exc)
@@ -1830,6 +1924,7 @@ class Root(BoxLayout):
     def fetch_and_save(self, url, audio, cache, choice):
         """Download one item; if this phone cannot join picture + sound, fall back to a single file."""
         self.force_single = False
+        self.current_url = url
         try:
             self.run_download(url, audio, cache, choice)
         except DownloadStopped:
@@ -1849,8 +1944,10 @@ class Root(BoxLayout):
             self.fetch_and_save(url, audio, cache, choice)
             text = ("Done! Saved a lower quality version (this phone can't join HD)"
                     if self.degraded else "Done! Saved in your Download folder")
+            text += self.drain_queue(cache)
             self.finish(text, GOLD if self.degraded else CYAN, 1, result=self.last_result)
         except DownloadStopped:
+            self.queue.clear()
             self.finish("Download cancelled", GREY, 0, notify=False)
         except Exception as exc:  # noqa: BLE001
             log_error("download " + url, exc)
@@ -1995,12 +2092,13 @@ class Root(BoxLayout):
             self.batch_note = ""
             self.keep_awake(False)
             self.show_result(result)
-            if notify and not self.foreground:
-                self.notify("Video Downloader", text)
+            self.busy, self.job_url = False, None
             self.video_btn.disabled = self.audio_btn.disabled = self.image_btn.disabled = False
             self.progress.set(value)
             self.show(text, color)
 
+        if notify and not self.foreground:
+            self.notify("Nazzel", text)
         Clock.schedule_once(update)
 
 
@@ -2010,6 +2108,7 @@ class TikTokApp(App):
     def build(self):
         Window.clearcolor = BG
         Window.softinput_mode = "below_target"
+        Window.bind(on_keyboard=self.on_key)
         root = Root(size_hint_y=None)
         self.main = root
         scroll = ScrollView(do_scroll_x=False)
@@ -2027,7 +2126,14 @@ class TikTokApp(App):
         host.add_widget(Intro(BOLD))
         return host
 
+    def on_key(self, _window, key, *_):
+        if key == 27 and self.main.busy and self.main.android:
+            self.main.android["activity"].moveTaskToBack(True)
+            return True
+        return False
+
     def on_start(self):
+        self.user_data_dir  # first read must be on the main thread (uses Java)
         premium.refresh()
         from auth import require_login
         Clock.schedule_once(lambda _dt: require_login(), 2.8)
